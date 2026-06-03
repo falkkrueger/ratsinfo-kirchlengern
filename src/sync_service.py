@@ -9,22 +9,29 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import logging
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, TYPE_CHECKING
 import json
 import re
 
 from oparl_client.client import OParlClient
+
+if TYPE_CHECKING:
+    from database.connection import DatabaseConnection
+
+HAS_DB = False
+DatabaseConnection = type(None)  # Type hint fallback
 
 try:
     from database.models import (
         Body, Meeting, AgendaItem, Paper, File, 
         Organization, Person, LegislativeTerm, SyncStatus
     )
-    from database.connection import DatabaseConnection
+    from database.connection import DatabaseConnection as RealDBConnection
+    DatabaseConnection = RealDBConnection
     HAS_DB = True
-except ImportError:
-    HAS_DB = False
-    print("Database module not available (running without DB)")
+except ImportError as e:
+    logger = logging.getLogger(__name__)
+    logger.debug(f"Database module not available: {e}")
 
 
 # Logging configuration
@@ -40,7 +47,7 @@ class RatsinfoSync:
     Synchronisationsservice für Ratsinfo-Daten
     """
     
-    def __init__(self, db: Optional[DatabaseConnection] = None):
+    def __init__(self, db=None):
         self.client = OParlClient()
         self.db = db
         self.stats = {
