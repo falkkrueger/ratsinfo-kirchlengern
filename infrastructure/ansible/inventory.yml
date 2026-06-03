@@ -1,0 +1,15 @@
+all:
+  children:
+    proxmox:
+      hosts:
+        proxleno:
+          ansible_host: 192.168.5.10
+          ansible_user: root
+    lxc_containers:
+      hosts:
+        ctransinfosync:
+          ansible_host: 192.168.5.125
+          ansible_user: root
+          vmid: 125
+      vars:
+        ansible_python_interpreter: /usr/bin/python3

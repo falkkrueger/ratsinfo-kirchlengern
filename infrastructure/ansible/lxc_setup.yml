@@ -1,0 +1,159 @@
+---
+# Ansible Playbook für LXC ctRatsinfoSync Setup
+- name: Setup LXC ctRatsinfoSync on Proxmox
+  hosts: proxmox
+  gather_facts: false
+  vars:
+    vmid: 125
+    ct_name: ctRatsinfoSync
+    template: "local:vztmpl/ubuntu-24.04-standard_24.04-1_amd64.tar.gz"
+    storage: local-zfs
+    rootfs_size: "20G"
+    memory: 2048
+    swap: 512
+    cpus: 2
+    bridge: vmbr0
+
+  tasks:
+    - name: Check if LXC already exists
+      ansible.builtin.command: "pct config {{ vmid }}"
+      register: lxc_exists
+      ignore_errors: true
+      changed_when: false
+
+    - name: Download Ubuntu 24.04 template
+      ansible.builtin.command: "pveam download local ubuntu-24.04-standard_24.04-1_amd64.tar.gz"
+      when: lxc_exists.rc != 0
+      ignore_errors: true
+
+    - name: Create LXC container
+      ansible.builtin.command: >
+        pct create {{ vmid }} {{ template }}
+        --hostname {{ ct_name }}
+        --storage {{ storage }}
+        --rootfs {{ storage }}:{{ rootfs_size }}
+        --memory {{ memory }}
+        --swap {{ swap }}
+        --cores {{ cpus }}
+        --net0 name=eth0,bridge={{ bridge }},ip=dhcp
+        --features nesting=1
+        --unprivileged 0
+        --onboot 1
+      when: lxc_exists.rc != 0
+
+    - name: Start LXC container
+      ansible.builtin.command: "pct start {{ vmid }}"
+      when: lxc_exists.rc != 0
+
+    - name: Wait for container
+      ansible.builtin.pause:
+        seconds: 10
+      when: lxc_exists.rc != 0
+
+- name: Configure ctRatsinfoSync
+  hosts: ctransinfosync
+  gather_facts: true
+  become: true
+  vars:
+    db_name: ratsinfo
+    db_user: ratsinfo
+    db_password: ratsinfo
+
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name:
+          - curl
+          - wget
+          - gnupg2
+          - lsb-release
+          - ca-certificates
+          - software-properties-common
+          - git
+          - sudo
+          - build-essential
+          - libpq-dev
+          - libmagic1
+        state: present
+
+    - name: Add PostgreSQL 16 repository key
+      ansible.builtin.apt_key:
+        url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+        keyring: /usr/share/keyrings/postgresql-keyring.gpg
+
+    - name: Add PostgreSQL 16 repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/postgresql-keyring.gpg] http://apt.postgresql.org/pub/repos/apt {{ ansible_distribution_release }}-pgdg main"
+        filename: pgdg
+
+    - name: Install PostgreSQL 16
+      ansible.builtin.apt:
+        name:
+          - postgresql-16
+          - postgresql-client-16
+          - postgresql-contrib-16
+          - postgis
+        state: present
+
+    - name: Install Python 3.12
+      ansible.builtin.apt:
+        name:
+          - python3.12
+          - python3.12-venv
+          - python3-pip
+          - python3-dev
+        state: present
+
+    - name: Install Tesseract OCR
+      ansible.builtin.apt:
+        name:
+          - tesseract-ocr
+          - tesseract-ocr-deu
+          - libtesseract-dev
+          - poppler-utils
+          - libpoppler-dev
+        state: present
+
+    - name: Enable PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        enabled: true
+        state: started
+
+    - name: Create PostgreSQL user
+      ansible.builtin.postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+        role_attr_flags: CREATEDB
+      become_user: postgres
+
+    - name: Create PostgreSQL database
+      ansible.builtin.postgresql_db:
+        name: "{{ db_name }}"
+        owner: "{{ db_user }}"
+      become_user: postgres
+
+    - name: Create pg_trgm extension
+      ansible.builtin.postgresql_ext:
+        name: pg_trgm
+        db: "{{ db_name }}"
+      become_user: postgres
+
+    - name: Create postgis extension
+      ansible.builtin.postgresql_ext:
+        name: postgis
+        db: "{{ db_name }}"
+      become_user: postgres
+
+    - name: Print versions
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - tesseract --version
+        - python3.12 --version
+        - psql --version
+      changed_when: false
