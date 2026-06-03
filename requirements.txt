@@ -1,0 +1,16 @@
+# Core
+requests>=2.31.0
+python-dotenv>=1.0.0
+
+# Database
+psycopg2-binary>=2.9.9
+SQLAlchemy>=2.0.0
+
+# Document Processing
+pytesseract>=0.3.10
+pdf2image>=1.16.3
+pillow>=10.1.0
+
+# Utilities
+beautifulsoup4>=4.12.0
+lxml>=4.9.0
