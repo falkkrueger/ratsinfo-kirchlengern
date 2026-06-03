@@ -3,9 +3,14 @@
 ## 1. Ausgangslage
 
 ### 1.1 Bestehende Situation
-- **System:** SD.NET RIM 4 (STERNBERG Software GmbH) - KEINE echte API
-- **Aktueller Sync:** HTML-Scraping via `ratsinfo_oparl_daily.py`
-- **Daten:** Nur Niederschriften (PDFs)
+
+**🎉 WICHTIGE KORREKTUR: Kirchlengern bietet ECHTE OParl 1.1 API!**
+
+- **System:** SD.NET RIM 4 (STERNBERG Software GmbH) - **MIT OParl 1.1 Support**
+- **API-Endpoint:** `https://kirchlengern.ratsinfomanagement.net/webservice/oparl/v1.1/`
+- **Format:** JSON-LD (OParl 1.1 Standard)
+- **Aktueller Sync:** OParl-Client via `ratsinfo_oparl_daily.py` (nur Niederschriften)
+- **Daten:** Nur Niederschriften (PDFs) - nicht alle Objekttypen genutzt
 - **Speicherung:** Lokal + Google Drive
 - **Frequenz:** Täglich 06:00 Uhr (Cronjob)
 - **Infrastruktur:** OpenClaw-Workspace (wird abgelöst)
@@ -150,7 +155,7 @@
 |---------|-------------|------------|
 | LXC-OS | Ubuntu 24.04 LTS | Langzeitsupport, Python-Optimiert |
 | Language | Python 3.12 | Bestehende Kenntnisse, viele Libraries |
-| Scraping | BeautifulSoup4 + requests | Robust für HTML-Parsing |
+| Scraping | ~~BeautifulSoup4 + requests~~ → **OParl-Client** | ~~HTML-Parsing~~ → JSON-LD API |
 | OCR | Tesseract + pytesseract | Open Source, gut für Deutsch |
 | PDF | pdfplumber + PyMuPDF | Native Text + Bild-Extraktion |
 | NLP | Spacy (de_core_news_lg) | Named Entity Recognition |
@@ -166,15 +171,41 @@
 
 ### 6.1 Externe Schnittstellen
 
-**SD.NET RIM 4 (ratsinfomanagement.net)**
-- **Typ:** HTML-Scraping (keine API)
-- **Endpoints:**
-  - `/body/1/meeting` - Sitzungen
-  - `/body/1/paper` - Vorlagen
-  - `/body/1/person` - Personen
-  - `/file/{id}/download` - PDF-Downloads
-- **Authentisierung:** Keine (öffentliche Daten)
-- **Taktung:** Respektvolle Delays (1-3s zwischen Requests)
+**OParl 1.1 API (Kirchlengern)**
+- **Basis:** `https://kirchlengern.ratsinfomanagement.net/webservice/oparl/v1.1/`
+- **Hersteller:** STERNBERG Software GmbH (SD.NET RIM 4)
+- **Version:** OParl 1.1
+- **Objekttypen:** Body, Meeting, Paper, Person, Organization, File
+- **Format:** JSON-LD (JSON for Linked Data)
+- **Auth:** Keine Authentifizierung nötig (öffentliche Daten)
+- **Pagination:** Via `?page` Parameter
+
+**Wichtige Endpoints:**
+```
+/system          → System-Informationen
+/body            → Körperschaft (Gemeinde)
+/body/{id}/meeting     → Sitzungen (paginiert)
+/body/{id}/paper       → Vorlagen (paginiert)
+/body/{id}/person      → Mandatsträger
+/body/{id}/organization → Gremien/Fraktionen
+/meeting/{id}    → Eine Sitzung inkl. AgendaItems
+/paper/{id}      → Eine Vorlage inkl. Anlagen
+/file/{id}       → Datei-Metadaten + Download-URL
+```
+
+**Beispiel-Response (System):**
+```json
+{
+  "id": "https://.../oparl/v1.1/system",
+  "type": "https://schema.oparl.org/1.1/System",
+  "oparlVersion": "https://schema.oparl.org/1.1/",
+  "body": "https://.../oparl/v1.1/body",
+  "name": "SD.NET RIM",
+  "vendor": "https://www.sitzungsdienst.net/",
+  "product": "https://www.sitzungsdienst.net/gremieninformationssystem/#oparl",
+  "STERNBERG:RIMVersion": "26.1.2"
+}
+```
 
 **Paperless-ngx (optional)**
 - **Typ:** REST-API
@@ -310,9 +341,9 @@ VOR jedem Deployment:
 
 | Risiko | Wahrscheinlichkeit | Impact | Mitigation |
 |--------|-------------------|--------|------------|
-| Website-Änderung (Scraping bricht) | Mittel | Hoch | Monitoring + Alert, schnelle Anpassung |
-| IP-Block durch Server | Gering | Mittel | Rate-Limiting, Delays, Proxy-Option |
-| OCR-Qualität schlecht | Mittel | Mittel | Training, Hybrid (Text+OCR) |
+| OParl-API-Änderungen | Gering | Hoch | Version-Pinning, Monitoring |
+| Rate-Limiting durch Server | Gering | Mittel | Respektvolle Delays (1-3s) |
+| OCR-Qualität schlecht | Mittel | Mittel | Training, Hybrid-Ansatz |
 | Speicherplatz voll | Gering | Hoch | Monitoring, Archivierung |
 | ChromaDB Performance | Gering | Mittel | Index-Optimierung, Caching |
 
