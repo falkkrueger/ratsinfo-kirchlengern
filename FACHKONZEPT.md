@@ -338,11 +338,11 @@ VOR jedem Deployment:
 
 ## 13. Offene Punkte
 
-- [ ] Entscheidung: GitHub Public oder Private?
-- [ ] Entscheidung: Optional OpenAI oder lokales LLM?
-- [ ] Entscheidung: Telegram-Bot Scope (nur Abfragen oder auch Broadcast?)
-- [ ] Abstimmung: Paperless-Integration priorisieren?
-- [ ] Test: OCR-Qualität mit Tesseract auf Beispiel-PDFs
+- [ ] Entscheidung: GitHub Public oder Private? - Private!
+- [ ] Entscheidung: Optional OpenAI oder lokales LLM? - Lokales Ollama mit cloud-llm
+- [ ] Entscheidung: Telegram-Bot Scope (nur Abfragen oder auch Broadcast?) - gern auch broadcast
+- [ ] Abstimmung: Paperless-Integration priorisieren? - interessant, gerne prüfen
+- [ ] Test: OCR-Qualität mit Tesseract auf Beispiel-PDFs - funzt in paperless auch gut, gerne machen
 
 ---
 
