@@ -110,7 +110,10 @@ def daemon(cfg: Config) -> None:
         conn.close()
     if never:
         log.info("Noch kein erfolgreicher Lauf: starte Erstabzug sofort")
-        run_once(cfg, full=True)
+        try:
+            run_once(cfg, full=True)
+        except Exception:  # nicht in eine Neustartschleife laufen
+            log.exception("Erstabzug fehlgeschlagen, nächster Versuch zum regulären Termin")
     while True:
         now = dt.datetime.now(tz)
         nxt = _next_run(now, cfg.daily_at)

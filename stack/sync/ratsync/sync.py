@@ -13,7 +13,7 @@ from typing import Any
 from . import db
 from .extract import extract_pdf, looks_like_pdf
 from .http import FetchError, ThrottledClient
-from .oparl import BODY_LISTS, embedded_objects, is_oparl_object, next_page_url, short_type, with_query
+from .oparl import BODY_LISTS, embedded_objects, is_oparl_object, page_items, short_type, with_query
 
 log = logging.getLogger(__name__)
 
@@ -60,13 +60,9 @@ def _walk_list(conn, client: ThrottledClient, source_id: int, list_url: str, run
         url = with_query(list_url, modified_since=since.isoformat(timespec="seconds")) if since else list_url
         from_start = True
     while url:
-        page = client.get_json(url)
-        items = page.get("data")
-        if items is None and is_oparl_object(page):  # Einzelobjekt statt Liste
-            items = [page]
-        nxt = next_page_url(page)
+        items, nxt = page_items(client.get_json(url))
         with conn.transaction():
-            _store_page(conn, source_id, items or [], run_id, stats)
+            _store_page(conn, source_id, items, run_id, stats)
             db.set_cursor(conn, source_id, list_url, nxt, since, run_id)
         url = nxt
     return from_start
@@ -87,9 +83,8 @@ def sync_objects(conn, client: ThrottledClient, source: dict, run_id: int,
     bodies: list[dict] = []
     url = body_url
     while url:
-        page = client.get_json(url)
-        bodies.extend(b for b in page.get("data", []) if is_oparl_object(b))
-        url = next_page_url(page)
+        items, url = page_items(client.get_json(url))
+        bodies.extend(b for b in items if is_oparl_object(b))
     with conn.transaction():
         _store_page(conn, sid, bodies, run_id, stats)
 
@@ -100,11 +95,13 @@ def sync_objects(conn, client: ThrottledClient, source: dict, run_id: int,
                 continue
             try:
                 complete = _walk_list(conn, client, sid, list_url, run_id, since, stats)
-            except FetchError as exc:
-                msg = f"{body.get('name', body['id'])} / {key}: {exc}"
-                log.error(msg)
+            except Exception as exc:  # eine kaputte Liste darf den Lauf nicht beenden
+                err_url = exc.url if isinstance(exc, FetchError) else list_url
+                detail = str(exc) if isinstance(exc, FetchError) else f"{type(exc).__name__}: {exc}"
+                msg = f"{body.get('name', body['id'])} / {key}: {detail}"
+                log.error(msg, exc_info=not isinstance(exc, FetchError))
                 problems.append(msg)
-                db.log_error(conn, run_id, exc.url, msg)
+                db.log_error(conn, run_id, err_url, msg)
                 if len(problems) >= 3:
                     problems.append("Abbruch nach drei fehlgeschlagenen Listen")
                     return stats, problems

@@ -15,7 +15,7 @@ import pytest
 
 from ratsync import db
 from ratsync.http import FetchError, ThrottledClient
-from ratsync.oparl import embedded_objects, object_hash, short_type, with_query
+from ratsync.oparl import embedded_objects, object_hash, page_items, short_type, with_query
 from ratsync.sync import sync_files, sync_objects
 
 BASE = "https://ris.example/oparl/v1.1"
@@ -67,12 +67,15 @@ class FakeOParl:
                       "oparlVersion": T})
         if path.endswith("/body"):
             return j({"data": [{"id": f"{BASE}/body/1", "type": T + "Body", "name": "Testgemeinde",
-                                "paper": f"{BASE}/body/1/paper", "person": f"{BASE}/body/1/person"}],
+                                "paper": f"{BASE}/body/1/paper", "person": f"{BASE}/body/1/person",
+                                "legislativeTermList": f"{BASE}/body/1/legislativeterm"}],
                       "links": {}})
         if path.endswith("/body/1/paper"):
             if page == 1:
                 return j({"data": [self.paper(1)], "links": {"next": with_query(url, page="2")}})
             return j({"data": [self.paper(2)] if self.include_paper_2 else [], "links": {}})
+        if path.endswith("/body/1/legislativeterm"):
+            return j([])  # SD.NET RIM liefert leere Listen als nacktes Array
         if path.endswith("/body/1/person"):
             return j({"data": [{"id": f"{BASE}/person/1", "type": T + "Person", "name": "Erika Muster"}],
                       "links": {}})
@@ -107,6 +110,13 @@ def test_with_query_keeps_existing_params():
     url = with_query("https://x/list?page=2", modified_since="2026-01-01T00:00:00+01:00")
     q = parse_qs(urlsplit(url).query)
     assert q["page"] == ["2"] and q["modified_since"] == ["2026-01-01T00:00:00+01:00"]
+
+
+def test_page_items_tolerates_bare_arrays():
+    assert page_items([]) == ([], None)
+    assert page_items({"data": [], "links": {"next": "https://x/2"}}) == ([], "https://x/2")
+    obj = {"id": "https://x/1", "type": T + "Paper"}
+    assert page_items(obj) == ([obj], None)
 
 
 def test_client_retries_on_429():

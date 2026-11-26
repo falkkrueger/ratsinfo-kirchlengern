@@ -63,3 +63,21 @@ def next_page_url(page: dict) -> str | None:
     links = page.get("links") or {}
     nxt = links.get("next")
     return nxt if isinstance(nxt, str) and nxt else None
+
+
+def page_items(page: Any) -> tuple[list, str | None]:
+    """Einträge und Folgeseite einer Listenantwort.
+
+    Toleriert Abweichungen vom Standard: ein nacktes JSON-Array (z. B. `[]` bei leeren
+    Listen in SD.NET RIM) und ein Einzelobjekt statt einer Liste.
+    """
+    if isinstance(page, list):
+        return page, None
+    if not isinstance(page, dict):
+        return [], None
+    items = page.get("data")
+    if items is None and is_oparl_object(page):
+        return [page], None
+    if not isinstance(items, list):
+        items = []
+    return items, next_page_url(page)
