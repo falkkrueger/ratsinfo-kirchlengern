@@ -1,3 +1,7 @@
-__pycache__/
+*.egg-info/
 *.pyc
+*.whl
 .env
+.pytest_cache/
+__pycache__/
+stack/.env

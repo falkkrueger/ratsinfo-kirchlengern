@@ -1,0 +1,210 @@
+"""Tests gegen eine nachgebaute OParl-Schnittstelle (httpx.MockTransport).
+
+Die Integrationstests brauchen eine leere PostgreSQL-Datenbank in TEST_DATABASE_URL.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import pathlib
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pymupdf
+import pytest
+
+from ratsync import db
+from ratsync.http import FetchError, ThrottledClient
+from ratsync.oparl import embedded_objects, object_hash, short_type, with_query
+from ratsync.sync import sync_files, sync_objects
+
+BASE = "https://ris.example/oparl/v1.1"
+T = "https://schema.oparl.org/1.1/"
+SCHEMA = pathlib.Path(__file__).resolve().parents[2] / "db" / "init" / "001_schema.sql"
+
+
+def _pdf_bytes(text: str | None) -> bytes:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    if text:
+        page.insert_text((72, 72), text)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+class FakeOParl:
+    """Kleine OParl-Schnittstelle mit 2 Seiten Papers und eingebetteten Dateien."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.fail_429 = 0
+        self.paper_name = "Antrag Radweg"
+        self.include_paper_2 = True
+
+    def paper(self, n: int) -> dict:
+        return {
+            "id": f"{BASE}/paper/{n}", "type": T + "Paper", "name": self.paper_name if n == 1 else f"Vorlage {n}",
+            "reference": f"2026/{n}", "modified": "2026-11-20T18:00:00+01:00",
+            "web": f"https://ris.example/vorgang/{n}",
+            "mainFile": {"id": f"{BASE}/file/{n}", "type": T + "File", "name": f"Datei {n}",
+                         "mimeType": "application/pdf", "accessUrl": f"https://ris.example/files/{n}.pdf",
+                         "modified": "2026-11-20T18:00:00+01:00"},
+        }
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        self.calls.append(url)
+        if self.fail_429:
+            self.fail_429 -= 1
+            return httpx.Response(429, headers={"Retry-After": "1"})
+        path = urlsplit(url).path
+        q = parse_qs(urlsplit(url).query)
+        page = int(q.get("page", ["1"])[0])
+        j = lambda data: httpx.Response(200, json=data, headers={"content-type": "application/json"})
+        if path.endswith("/system"):
+            return j({"id": f"{BASE}/system", "type": T + "System", "body": f"{BASE}/body",
+                      "oparlVersion": T})
+        if path.endswith("/body"):
+            return j({"data": [{"id": f"{BASE}/body/1", "type": T + "Body", "name": "Testgemeinde",
+                                "paper": f"{BASE}/body/1/paper", "person": f"{BASE}/body/1/person"}],
+                      "links": {}})
+        if path.endswith("/body/1/paper"):
+            if page == 1:
+                return j({"data": [self.paper(1)], "links": {"next": with_query(url, page="2")}})
+            return j({"data": [self.paper(2)] if self.include_paper_2 else [], "links": {}})
+        if path.endswith("/body/1/person"):
+            return j({"data": [{"id": f"{BASE}/person/1", "type": T + "Person", "name": "Erika Muster"}],
+                      "links": {}})
+        if path.endswith("/files/1.pdf"):
+            return httpx.Response(200, content=_pdf_bytes("Beschluss zum Radweg an der Hauptstrasse"),
+                                  headers={"content-type": "application/pdf"})
+        if path.endswith("/files/2.pdf"):
+            return httpx.Response(200, content=_pdf_bytes(None), headers={"content-type": "application/pdf"})
+        return httpx.Response(404)
+
+
+def make_client(fake: FakeOParl) -> ThrottledClient:
+    return ThrottledClient("test", min_interval=0, timeout=5, max_retries=3,
+                           transport=httpx.MockTransport(fake.handler), sleep=lambda s: None)
+
+
+# --- reine Hilfsfunktionen ------------------------------------------------------
+
+def test_short_type_and_embedded():
+    fake = FakeOParl()
+    p = fake.paper(1)
+    assert short_type(p["type"]) == "Paper"
+    assert short_type("https://example.org/x") is None
+    assert [e["id"] for e in embedded_objects(p)] == [f"{BASE}/file/1"]
+
+
+def test_hash_is_order_independent():
+    assert object_hash({"a": 1, "b": 2}) == object_hash({"b": 2, "a": 1})
+
+
+def test_with_query_keeps_existing_params():
+    url = with_query("https://x/list?page=2", modified_since="2026-01-01T00:00:00+01:00")
+    q = parse_qs(urlsplit(url).query)
+    assert q["page"] == ["2"] and q["modified_since"] == ["2026-01-01T00:00:00+01:00"]
+
+
+def test_client_retries_on_429():
+    fake = FakeOParl()
+    fake.fail_429 = 2
+    client = make_client(fake)
+    assert client.get_json(f"{BASE}/system")["type"].endswith("System")
+    assert client.delayed and client.requests == 3
+
+
+def test_client_rejects_html():
+    client = ThrottledClient("t", 0, 5, 0, transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, text="<html>WAF</html>", headers={"content-type": "text/html"})),
+        sleep=lambda s: None)
+    with pytest.raises(FetchError):
+        client.get_json("https://x/system")
+
+
+def test_throttle_waits_between_requests():
+    waits: list[float] = []
+    now = [0.0]
+    client = ThrottledClient("t", 2.5, 5, 0, transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={}, headers={"content-type": "application/json"})),
+        sleep=lambda s: (waits.append(s), now.__setitem__(0, now[0] + s)), clock=lambda: now[0])
+    now[0] = 100.0
+    client.get_json("https://x/a")
+    client.get_json("https://x/b")
+    assert waits and abs(waits[-1] - 2.5) < 1e-6
+
+
+# --- Integration mit PostgreSQL -------------------------------------------------
+
+@pytest.fixture()
+def conn():
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("TEST_DATABASE_URL nicht gesetzt")
+    c = db.connect(url)
+    c.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+    c.execute(SCHEMA.read_text())
+    yield c
+    c.close()
+
+
+def test_full_then_incremental_sync(conn, tmp_path):
+    fake = FakeOParl()
+    sid = db.ensure_source(conn, "Test", f"{BASE}/system")
+    source = {"id": sid, "url": f"{BASE}/system", "name": "Test"}
+    client = make_client(fake)
+
+    run1 = db.start_run(conn, sid, "objects", None)
+    stats, problems = sync_objects(conn, client, source, run1, None)
+    assert problems == []
+    counts = {r["type"]: r["active"] for r in conn.execute("SELECT * FROM v_counts").fetchall()}
+    assert counts == {"System": 1, "Body": 1, "Paper": 2, "Person": 1, "File": 2}
+    # eingebettete Datei ist als embedded markiert
+    assert conn.execute("SELECT embedded FROM oparl_object WHERE id = %s", (f"{BASE}/file/1",)).fetchone()["embedded"]
+
+    # Dateien: Text auslesen, leere Seite als OCR-Kandidat
+    fstats = sync_files(conn, client, source, run1, max_bytes=10 << 20, tmp_dir=str(tmp_path))
+    rows = {r["file_id"]: r for r in conn.execute("SELECT * FROM file_text").fetchall()}
+    assert rows[f"{BASE}/file/1"]["status"] == "ok"
+    assert "Radweg" in rows[f"{BASE}/file/1"]["pages"][0]
+    assert rows[f"{BASE}/file/2"]["status"] == "needs_ocr"
+    assert list(tmp_path.iterdir()) == []  # PDFs wurden gelöscht
+    assert fstats.total["file_ok"] == 2
+
+    # Zweiter Lauf: unverändert, nichts Neues; Dateien werden nicht erneut geladen
+    calls_before = len(fake.calls)
+    run2 = db.start_run(conn, sid, "objects", None)
+    stats2, _ = sync_objects(conn, client, source, run2, dt.datetime(2026, 11, 19, tzinfo=dt.timezone.utc))
+    assert stats2.total["created"] == 0 and stats2.total["updated"] == 0
+    assert any("modified_since" in c for c in fake.calls[calls_before:])
+    sync_files(conn, client, source, run2, max_bytes=10 << 20, tmp_dir=str(tmp_path))
+    assert not any(c.endswith(".pdf") for c in fake.calls[calls_before:])
+
+    # Änderung an Paper 1 wird erkannt
+    fake.paper_name = "Antrag Radweg (geändert)"
+    run3 = db.start_run(conn, sid, "objects", None)
+    stats3, _ = sync_objects(conn, client, source, run3, None)
+    assert stats3.by_type["Paper"]["updated"] == 1
+
+    # Vollabgleich: Paper 2 verschwindet aus der Liste -> als gelöscht markiert
+    fake.include_paper_2 = False
+    run4 = db.start_run(conn, sid, "objects", None)
+    stats4, _ = sync_objects(conn, client, source, run4, None)
+    assert stats4.by_type["Paper"]["deleted"] == 1
+    assert conn.execute("SELECT count(*) AS n FROM v_paper").fetchone()["n"] == 1
+
+
+def test_resume_from_cursor(conn):
+    fake = FakeOParl()
+    sid = db.ensure_source(conn, "Test", f"{BASE}/system")
+    source = {"id": sid, "url": f"{BASE}/system", "name": "Test"}
+    run = db.start_run(conn, sid, "objects", None)
+    # Simuliert Abbruch nach Seite 1: Cursor zeigt auf Seite 2
+    db.set_cursor(conn, sid, f"{BASE}/body/1/paper", f"{BASE}/body/1/paper?page=2", None, run)
+    sync_objects(conn, make_client(fake), source, run, None)
+    paper_calls = [c for c in fake.calls if "/paper" in c]
+    assert paper_calls == [f"{BASE}/body/1/paper?page=2"]
+    assert db.get_cursor(conn, sid, f"{BASE}/body/1/paper")["next_url"] is None
