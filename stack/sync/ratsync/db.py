@@ -208,7 +208,7 @@ MARKDOWN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS file_markdown (
     source_id      INTEGER NOT NULL,
     file_id        TEXT NOT NULL,
-    status         TEXT NOT NULL CHECK (status IN ('ok', 'empty', 'error')),
+    status         TEXT NOT NULL,
     source_sha256  TEXT,                -- file_text.sha256 der umgewandelten Fassung
     engine         TEXT NOT NULL,
     ocr            TEXT,                -- 'auto' (nur Bildbereiche) oder 'full'
@@ -221,6 +221,10 @@ CREATE TABLE IF NOT EXISTS file_markdown (
     PRIMARY KEY (source_id, file_id),
     FOREIGN KEY (source_id, file_id) REFERENCES oparl_object(source_id, id) ON DELETE CASCADE
 );
+ALTER TABLE file_markdown ADD COLUMN IF NOT EXISTS quality REAL;
+ALTER TABLE file_markdown DROP CONSTRAINT IF EXISTS file_markdown_status_check;
+ALTER TABLE file_markdown ADD CONSTRAINT file_markdown_status_check
+    CHECK (status IN ('ok', 'empty', 'low_quality', 'error'));
 CREATE OR REPLACE VIEW v_markdown_status AS
 SELECT s.name AS source, coalesce(m.status, 'offen') AS status, count(*) AS n
 FROM oparl_object o JOIN source s ON s.id = o.source_id
@@ -258,11 +262,11 @@ def files_to_convert(conn, limit: int, max_attempts: int = 3) -> list[dict]:
 
 def save_markdown(conn, source_id: int, file_id: str, *, status: str, source_sha256: str | None,
                   engine: str, ocr: str | None, pages: list[str] | None, seconds: float | None,
-                  error: str | None = None) -> None:
+                  error: str | None = None, quality: float | None = None) -> None:
     conn.execute(
         """INSERT INTO file_markdown (source_id, file_id, status, source_sha256, engine, ocr,
-                                      page_count, pages, seconds, error)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                      page_count, pages, seconds, error, quality)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            ON CONFLICT (source_id, file_id) DO UPDATE SET
              status = EXCLUDED.status, source_sha256 = EXCLUDED.source_sha256,
              engine = EXCLUDED.engine,
@@ -271,9 +275,10 @@ def save_markdown(conn, source_id: int, file_id: str, *, status: str, source_sha
              pages = COALESCE(EXCLUDED.pages, file_markdown.pages),
              converted_at = now(), seconds = EXCLUDED.seconds,
              attempts = CASE WHEN EXCLUDED.status = 'error' THEN file_markdown.attempts + 1 ELSE 1 END,
-             error = EXCLUDED.error""",
+             error = EXCLUDED.error,
+             quality = COALESCE(EXCLUDED.quality, file_markdown.quality)""",
         (source_id, file_id, status, source_sha256, engine, ocr,
-         len(pages) if pages is not None else None, pages, seconds, error))
+         len(pages) if pages is not None else None, pages, seconds, error, quality))
 
 
 # --- Status ------------------------------------------------------------------

@@ -58,6 +58,7 @@ services:
       OMP_NUM_THREADS: ${DOCLING_THREADS:-4}
       DOCLING_TABLE_MODE: ${DOCLING_TABLE_MODE:-accurate}
       DOCLING_OCR_SCALE: ${DOCLING_OCR_SCALE:-2.0}
+      DOCLING_OCR_ENGINE: ${DOCLING_OCR_ENGINE:-tesseract}
     tmpfs:
       - /tmp/ratsync:size=512m,uid=10001
     # Andere Dienste auf dem Host (Ollama, ComfyUI) nicht ausbremsen

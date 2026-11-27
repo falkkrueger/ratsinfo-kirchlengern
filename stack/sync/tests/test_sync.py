@@ -230,7 +230,7 @@ class FakeConverter:
         from ratsync.convert import Converted
         self.calls.append((path, force_ocr))
         if force_ocr:
-            return Converted(pages=["# Gescannt\n\nText aus OCR"], ocr="full")
+            return Converted(pages=["# Gescannt\n\nDer Rat beschließt den Haushalt 2026."], ocr="full")
         return Converted(pages=["# Beschluss\n\n| A | B |\n|---|---|\n| 1 | 2 |"], ocr="auto")
 
 
@@ -253,7 +253,7 @@ def test_convert_files(conn, tmp_path):
 
     conv = FakeConverter()
     counts = convert_files(conn, client, conv, tmp_dir=str(tmp_path), max_bytes=10 << 20)
-    assert counts == {"ok": 2, "empty": 0, "error": 0}
+    assert counts == {"ok": 2, "empty": 0, "low_quality": 0, "error": 0}
     # Scan (needs_ocr) zuerst und mit voller OCR
     assert conv.calls[0][1] is True and conv.calls[1][1] is False
     rows = {r["file_id"]: r for r in conn.execute("SELECT * FROM file_markdown").fetchall()}
@@ -262,7 +262,7 @@ def test_convert_files(conn, tmp_path):
     assert list(tmp_path.iterdir()) == []
     # Zweiter Durchlauf: nichts mehr zu tun
     assert convert_files(conn, client, conv, tmp_dir=str(tmp_path), max_bytes=10 << 20) == \
-        {"ok": 0, "empty": 0, "error": 0}
+        {"ok": 0, "empty": 0, "low_quality": 0, "error": 0}
     st = db.status_summary(conn)
     assert {r["status"]: r["n"] for r in st["markdown"]} == {"ok": 2}
 
@@ -300,3 +300,13 @@ def test_convert_stops_after_error_streak(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(convert, "MAX_CONSECUTIVE_ERRORS", 2)
     with pytest.raises(RuntimeError):
         convert.convert_files(conn, client, Broken(), tmp_dir=str(tmp_path), max_bytes=10 << 20)
+
+
+def test_text_quality_flags_ocr_garbage():
+    from ratsync.convert import Converted, text_quality
+    garbage = ["Zu erkeunev M;t etwas Q Zuu cliese+ <!-- image -->", "| 5 | % | 8 | ;; | ~ 3 |"]
+    good = ["## Wirtschaftsplan 2025\n\n| Umsatzerlöse | 1.234.567 | 12,5 % |\n\nDer Ausschuss empfiehlt die Annahme."]
+    assert text_quality(garbage) < 0.5 < text_quality(good)
+    assert Converted(pages=garbage, ocr="full").status == "low_quality"
+    assert Converted(pages=garbage, ocr="auto").status == "ok"   # nur OCR-Ergebnisse werden bewertet
+    assert Converted(pages=["<!-- image -->"], ocr="full").status == "empty"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -44,14 +45,42 @@ def guess_extension(mime_type: str | None, name: str | None) -> str:
     return (mimetypes.guess_extension(mime_type or "") or ".pdf")
 
 
+_MD_NOISE = re.compile(r"<!--.*?-->|[|#*_`>]|-{3,}")
+_WORD = re.compile(r"^[(\"„]?[A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß-]{2,}[.,;:!?)\"“]*$")
+_NUMBER = re.compile(r"^[(]?[+-]?\d[\d.,/%€-]+[)]?$")
+MIN_QUALITY = 0.5  # Anteil plausibler Wörter, darunter gilt OCR als Zeichensalat
+
+
+def text_quality(pages: list[str]) -> float | None:
+    """Anteil plausibler Wörter und Zahlen (0..1); None, wenn kein Text da ist.
+
+    Einzelzeichen, Satzzeichenreste und Fragmente wie "M;t" zählen als Müll.
+    """
+    tokens = _MD_NOISE.sub(" ", " ".join(pages)).split()
+    if not tokens:
+        return None
+    good = sum(1 for t in tokens if (_WORD.match(t) and re.search(r"[aeiouäöüyAEIOUÄÖÜ]", t))
+               or _NUMBER.match(t))
+    return good / len(tokens)
+
+
 @dataclass
 class Converted:
     pages: list[str] = field(default_factory=list)
     ocr: str = "auto"
 
     @property
+    def quality(self) -> float | None:
+        return text_quality(self.pages)
+
+    @property
     def status(self) -> str:
-        return "ok" if any(p.strip() for p in self.pages) else "empty"
+        q = self.quality
+        if q is None:
+            return "empty"
+        if self.ocr == "full" and q < MIN_QUALITY:
+            return "low_quality"  # z. B. Handschrift: später an ein Vision-Modell
+        return "ok"
 
 
 class DoclingConverter:
@@ -62,12 +91,13 @@ class DoclingConverter:
     """
 
     def __init__(self, threads: int = 4, chunk_pages: int = 25, artifacts_path: str | None = None,
-                 table_mode: str = "accurate", ocr_scale: float = 2.0):
+                 table_mode: str = "accurate", ocr_scale: float = 2.0, ocr_engine: str = "tesseract"):
         self.chunk_pages = chunk_pages
         self.threads = threads
         self.artifacts_path = artifacts_path
         self.table_mode = table_mode
         self.ocr_scale = ocr_scale
+        self.ocr_engine = ocr_engine
         self._mode: bool | None = None
         self._conv = None
         self._build(False)  # Optionen früh prüfen; Modelle lädt Docling erst bei Bedarf
@@ -77,7 +107,8 @@ class DoclingConverter:
 
         from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
         from docling.datamodel.base_models import InputFormat
-        from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions, TableFormerMode
+        from docling.datamodel.pipeline_options import (EasyOcrOptions, PdfPipelineOptions, TableFormerMode,
+                                                        TesseractCliOcrOptions)
         from docling.datamodel.settings import settings
         from docling.document_converter import DocumentConverter, PdfFormatOption
 
@@ -90,8 +121,12 @@ class DoclingConverter:
         opts.table_structure_options.mode = (TableFormerMode.FAST if self.table_mode == "fast"
                                              else TableFormerMode.ACCURATE)
         opts.table_structure_options.do_cell_matching = True
-        opts.ocr_options = EasyOcrOptions(lang=["de", "en"], force_full_page_ocr=force_ocr,
-                                          scale=self.ocr_scale, download_enabled=not self.artifacts_path)
+        if self.ocr_engine == "easyocr":
+            opts.ocr_options = EasyOcrOptions(lang=["de", "en"], force_full_page_ocr=force_ocr,
+                                              scale=self.ocr_scale, download_enabled=not self.artifacts_path)
+        else:
+            # Tesseract erkennt die Seitenlage (OSD) und dreht quer liegende Scans zurück.
+            opts.ocr_options = TesseractCliOcrOptions(lang=["deu", "eng"], force_full_page_ocr=force_ocr)
         opts.accelerator_options = AcceleratorOptions(num_threads=self.threads, device=AcceleratorDevice.CPU)
         opts.images_scale = 1.0
         opts.generate_page_images = False
@@ -137,7 +172,7 @@ def convert_files(conn, client: ThrottledClient, converter, *, tmp_dir: str, max
     """Wandelt offene Dateien aller aktiven Quellen um. Rückgabe: Zähler."""
     db.ensure_markdown_schema(conn)
     os.makedirs(tmp_dir, exist_ok=True)
-    counts = {"ok": 0, "empty": 0, "error": 0}
+    counts = {"ok": 0, "empty": 0, "low_quality": 0, "error": 0}
     done = 0
     streak = 0
     while limit is None or done < limit:
@@ -174,7 +209,7 @@ def _convert_one(conn, client, converter, row: dict, tmp_dir: str, max_bytes: in
                                 page_count=row["page_count"])
         db.save_markdown(conn, row["source_id"], row["id"], status=res.status,
                          source_sha256=row["sha256"], engine=ENGINE, ocr=res.ocr, pages=res.pages,
-                         seconds=time.monotonic() - started)
+                         seconds=time.monotonic() - started, quality=res.quality)
         log.info("Datei %s: %s, %d Seiten in %.0f s", row["id"], res.status, len(res.pages),
                  time.monotonic() - started)
         return res.status
