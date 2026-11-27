@@ -46,21 +46,64 @@ def guess_extension(mime_type: str | None, name: str | None) -> str:
 
 
 _MD_NOISE = re.compile(r"<!--.*?-->|[|#*_`>]|-{3,}")
-_WORD = re.compile(r"^[(\"„]?[A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß-]{2,}[.,;:!?)\"“]*$")
-_NUMBER = re.compile(r"^[(]?[+-]?\d[\d.,/%€-]+[)]?$")
-MIN_QUALITY = 0.5  # Anteil plausibler Wörter, darunter gilt OCR als Zeichensalat
+_STRIP = "()[]{}\"'„“”‚‘’.,;:!?«»"
+_LETTERS = re.compile(r"^[A-Za-zÄÖÜäöüß]+(-[A-Za-zÄÖÜäöüß]+)*$")
+_NUMBER = re.compile(r"^[+-]?\d[\d.,/%€-]+$")
+MIN_QUALITY = 0.5  # Anteil echter Wörter, darunter gilt OCR als Zeichensalat
+DICT_PATH = os.environ.get("DICT_PATH", "/usr/share/dict/ngerman")
+_words: set[str] | None = None
 
 
-def text_quality(pages: list[str]) -> float | None:
-    """Anteil plausibler Wörter und Zahlen (0..1); None, wenn kein Text da ist.
+def load_words(path: str = DICT_PATH) -> set[str]:
+    """Deutsches Wörterbuch (Paket wngerman), klein geschrieben. Leer, wenn nicht vorhanden."""
+    global _words
+    if _words is None:
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                _words = {w.strip().lower() for w in fh if len(w.strip()) >= 2}
+        except FileNotFoundError:
+            log.warning("Kein Wörterbuch unter %s, Qualitätsprüfung nur grob", path)
+            _words = set()
+    return _words
 
-    Einzelzeichen, Satzzeichenreste und Fragmente wie "M;t" zählen als Müll.
+
+def _is_word(token: str, words: set[str]) -> bool:
+    t = token.lower()
+    if t in words:
+        return True
+    # Zusammensetzungen (Nahwärmeversorgung, Schrägparkplätze): zwei Wörterbuchteile, ggf. mit Fugen-s
+    for i in range(3, len(t) - 2):
+        head, tail = t[:i], t[i:]
+        if (head in words or (head.endswith("s") and head[:-1] in words)) and \
+                (tail in words or _is_compound_tail(tail, words)):
+            return True
+    return False
+
+
+def _is_compound_tail(tail: str, words: set[str]) -> bool:
+    return any(tail[:i] in words and tail[i:] in words for i in range(3, len(tail) - 2))
+
+
+def text_quality(pages: list[str], words: set[str] | None = None) -> float | None:
+    """Anteil echter Wörter und Zahlen (0..1); None, wenn kein Text da ist.
+
+    Mit Wörterbuch zählt ein Wort nur, wenn es (oder seine Teile) dort steht; Einzelzeichen,
+    Fragmente wie "M;t" und Spiegelschrift wie "yexyoNBowsBunieyeg" zählen als Müll.
     """
-    tokens = _MD_NOISE.sub(" ", " ".join(pages)).split()
+    words = load_words() if words is None else words
+    tokens = [t.strip(_STRIP) for t in _MD_NOISE.sub(" ", " ".join(pages)).split()]
+    tokens = [t for t in tokens if t]
     if not tokens:
         return None
-    good = sum(1 for t in tokens if (_WORD.match(t) and re.search(r"[aeiouäöüyAEIOUÄÖÜ]", t))
-               or _NUMBER.match(t))
+    good = 0
+    for t in tokens:
+        if _NUMBER.match(t):
+            good += 1
+        elif len(t) >= 3 and _LETTERS.match(t):
+            if words:
+                good += all(_is_word(part, words) for part in t.split("-"))
+            else:
+                good += bool(re.search(r"[aeiouäöüyAEIOUÄÖÜ]", t))
     return good / len(tokens)
 
 
@@ -140,6 +183,22 @@ class DoclingConverter:
         return self._conv
 
     def convert(self, path: str, force_ocr: bool, page_count: int | None) -> Converted:
+        if not (force_ocr and path.endswith(".pdf")):
+            return self._convert(path, force_ocr, page_count)
+        # Scans: Seitenlage vorab mit Tesseract-OSD korrigieren (auch 180°)
+        fix_orientation(path)
+        best = self._convert(path, True, page_count)
+        q = best.quality
+        if q is not None and q < RETRY_QUALITY:
+            # Rückfall: OSD hat sich geirrt oder nichts erkannt -> auf den Kopf gestellt nochmal
+            rotate_all(path, 180)
+            alt = self._convert(path, True, page_count)
+            if (alt.quality or 0) > q:
+                log.info("%s: um 180° gedreht besser (%.2f statt %.2f)", path, alt.quality, q)
+                best = alt
+        return best
+
+    def _convert(self, path: str, force_ocr: bool, page_count: int | None) -> Converted:
         conv = self._build(force_ocr)
         out = Converted(ocr="full" if force_ocr else "auto")
         if path.endswith(".pdf") and page_count:
@@ -157,6 +216,57 @@ class DoclingConverter:
         else:  # Formate ohne Seiten (docx, html)
             out.pages = [doc.export_to_markdown().strip()]
         return out
+
+
+RETRY_QUALITY = 0.7
+_OSD_ROTATE = re.compile(r"Rotate:\s*(\d+)")
+_OSD_CONF = re.compile(r"Orientation confidence:\s*([\d.]+)")
+
+
+def detect_rotation(png: bytes, min_conf: float = 1.5) -> int:
+    """Grad im Uhrzeigersinn, um die Seite aufzurichten (0, 90, 180, 270); 0 wenn unsicher."""
+    import subprocess
+
+    try:
+        res = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "0"], input=png,
+                             capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    out = res.stdout.decode("utf-8", "ignore")
+    rot, conf = _OSD_ROTATE.search(out), _OSD_CONF.search(out)
+    if not rot or not conf or float(conf.group(1)) < min_conf:
+        return 0
+    return int(rot.group(1)) % 360
+
+
+def fix_orientation(path: str, dpi: int = 150) -> list[int]:
+    """Dreht quer oder kopfüber liegende Seiten eines PDFs; Rückgabe: angewandte Winkel je Seite."""
+    import pymupdf
+
+    applied: list[int] = []
+    with pymupdf.open(path) as doc:
+        for page in doc:
+            pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+            rot = detect_rotation(pix.tobytes("png"))
+            if rot:
+                page.set_rotation((page.rotation + rot) % 360)
+            applied.append(rot)
+        if any(applied):
+            doc.save(path + ".rot", garbage=0)
+    if any(applied):
+        os.replace(path + ".rot", path)
+        log.info("%s: Seiten gedreht %s", path, applied)
+    return applied
+
+
+def rotate_all(path: str, degrees: int) -> None:
+    import pymupdf
+
+    with pymupdf.open(path) as doc:
+        for page in doc:
+            page.set_rotation((page.rotation + degrees) % 360)
+        doc.save(path + ".rot", garbage=0)
+    os.replace(path + ".rot", path)
 
 
 def _sync_running(conn) -> bool:

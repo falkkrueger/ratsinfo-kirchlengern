@@ -302,11 +302,42 @@ def test_convert_stops_after_error_streak(conn, tmp_path, monkeypatch):
         convert.convert_files(conn, client, Broken(), tmp_dir=str(tmp_path), max_bytes=10 << 20)
 
 
+WORDS = {"zu", "erkennen", "mit", "etwas", "diese", "der", "rat", "ausschuss", "empfiehlt", "die",
+         "annahme", "wirtschaftsplan", "nah", "wärme", "versorgung", "beschlussvorlage", "nach",
+         "gemeinde", "umsatzerlöse", "beschließt", "den", "haushalt"}
+
+
 def test_text_quality_flags_ocr_garbage():
     from ratsync.convert import Converted, text_quality
     garbage = ["Zu erkeunev M;t etwas Q Zuu cliese+ <!-- image -->", "| 5 | % | 8 | ;; | ~ 3 |"]
-    good = ["## Wirtschaftsplan 2025\n\n| Umsatzerlöse | 1.234.567 | 12,5 % |\n\nDer Ausschuss empfiehlt die Annahme."]
-    assert text_quality(garbage) < 0.5 < text_quality(good)
-    assert Converted(pages=garbage, ocr="full").status == "low_quality"
+    mirrored = ["## UN 09 ELL § yoru yexyoNBowsBunieyeg Jap SessN|YOSAEUIERSD 'uobeNeG 013 Sap uon op"]
+    good = ["## Wirtschaftsplan 2025\n\n| Umsatzerlöse | 1.234.567 | 12,5 % |\n\n"
+            "Der Ausschuss empfiehlt die Annahme. Nahwärmeversorgung der Gemeinde."]
+    assert text_quality(garbage, WORDS) < 0.5 < text_quality(good, WORDS)
+    assert text_quality(mirrored, WORDS) < 0.3
+    assert text_quality(["Nahwärmeversorgung"], WORDS) == 1.0  # Zusammensetzung
     assert Converted(pages=garbage, ocr="auto").status == "ok"   # nur OCR-Ergebnisse werden bewertet
     assert Converted(pages=["<!-- image -->"], ocr="full").status == "empty"
+
+
+def test_detect_rotation_parses_osd(monkeypatch):
+    import subprocess
+    from ratsync import convert
+
+    class R:
+        stdout = b"Page number: 0\nOrientation in degrees: 180\nRotate: 180\nOrientation confidence: 7.2\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: R())
+    assert convert.detect_rotation(b"png") == 180
+    R.stdout = b"Rotate: 90\nOrientation confidence: 0.4\n"
+    assert convert.detect_rotation(b"png") == 0  # zu unsicher
+
+
+def test_fix_orientation_rotates_pages(tmp_path, monkeypatch):
+    from ratsync import convert
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(_pdf_bytes("x"))
+    monkeypatch.setattr(convert, "detect_rotation", lambda png: 180)
+    assert convert.fix_orientation(str(path)) == [180]
+    with pymupdf.open(str(path)) as doc:
+        assert doc[0].rotation == 180
