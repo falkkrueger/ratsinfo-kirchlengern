@@ -1,0 +1,19 @@
+# Phase 3: Docling-Umwandlung (nur CPU). Großes Image (~3 GB) wegen PyTorch und Modellen.
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    HF_HOME=/opt/hf DOCLING_ARTIFACTS_PATH=/opt/docling-models OMP_NUM_THREADS=4
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+# PyTorch als CPU-Build, sonst zieht pip die CUDA-Variante (mehrere GB)
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision
+COPY pyproject.toml ./
+COPY ratsync ./ratsync
+RUN pip install --no-cache-dir ".[docling]"
+# Modelle (Layout, Tabellen, EasyOCR) ins Image legen, damit zur Laufzeit nichts nachgeladen wird
+RUN docling-tools models download -o /opt/docling-models layout tableformer easyocr \
+    && useradd --system --uid 10001 ratsync && mkdir -p /tmp/ratsync && chown ratsync /tmp/ratsync \
+    && chmod -R a+rX /opt/docling-models
+USER ratsync
+ENTRYPOINT ["ratsync"]
+CMD ["convert"]

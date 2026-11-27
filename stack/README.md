@@ -41,3 +41,15 @@ Umzug auf einen anderen Host: Dump erstellen, Repository und `.env` kopieren,
 cd sync && pip install -e '.[test]'
 TEST_DATABASE_URL=postgresql://… pytest -q   # braucht eine leere Test-Datenbank
 ```
+
+## Phase 3: Docling (Markdown und OCR)
+
+Der Dienst `docling` lädt jede bereits ausgelesene Datei erneut, wandelt sie mit
+Docling in Markdown um (Tabellen im genauen Modus, OCR Deutsch/Englisch; Scans mit
+voller Seiten-OCR) und speichert das Markdown je Seite in `file_markdown`. Die Datei
+wird danach gelöscht. Scans und Nicht-PDFs kommen zuerst dran.
+
+- Läuft nur auf der CPU (`DOCLING_CPUS`, Standard 4 Kerne; `DOCLING_MEM_LIMIT`, Standard 4 GB).
+- Pausiert, solange ein Sync-Lauf aktiv ist, damit nie zwei Prozesse das Ratsinfo abfragen.
+- Stand: `docker compose run --rm sync status` (Abschnitt `markdown`).
+- Probelauf: `docker compose run --rm docling convert --once --limit 3`.

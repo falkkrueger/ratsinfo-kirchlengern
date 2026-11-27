@@ -31,3 +31,8 @@ class Config:
     since_overlap_hours: int = field(default_factory=lambda: _int("SINCE_OVERLAP_HOURS", 24))
     seed_name: str | None = field(default_factory=lambda: os.environ.get("SEED_SOURCE_NAME"))
     seed_url: str | None = field(default_factory=lambda: os.environ.get("SEED_OPARL_URL"))
+    # Phase 3: Docling
+    docling_threads: int = field(default_factory=lambda: _int("DOCLING_THREADS", 4))
+    docling_chunk_pages: int = field(default_factory=lambda: _int("DOCLING_CHUNK_PAGES", 25))
+    docling_artifacts: str | None = field(default_factory=lambda: os.environ.get("DOCLING_ARTIFACTS_PATH"))
+    convert_idle_minutes: int = field(default_factory=lambda: _int("CONVERT_IDLE_MINUTES", 30))

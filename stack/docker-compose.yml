@@ -40,5 +40,28 @@ services:
       - /tmp/ratsync:size=512m,uid=10001
     command: ["daemon"]
 
+  # Phase 3: PDFs und Scans mit Docling in Markdown umwandeln (CPU, gedrosselt)
+  docling:
+    build:
+      context: ./sync
+      dockerfile: Dockerfile.docling
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://ratsinfo:${POSTGRES_PASSWORD}@db:5432/ratsinfo
+      TZ: Europe/Berlin
+      MIN_INTERVAL_SECONDS: ${MIN_INTERVAL_SECONDS:-2.5}
+      USER_AGENT: ${USER_AGENT:-ratsinfo-rag/0.1 (OParl-Sync)}
+      DOCLING_THREADS: ${DOCLING_THREADS:-4}
+      OMP_NUM_THREADS: ${DOCLING_THREADS:-4}
+    tmpfs:
+      - /tmp/ratsync:size=512m,uid=10001
+    # Andere Dienste auf dem Host (Ollama, ComfyUI) nicht ausbremsen
+    cpus: ${DOCLING_CPUS:-4}
+    mem_limit: ${DOCLING_MEM_LIMIT:-4g}
+    command: ["convert"]
+
 volumes:
   pgdata:

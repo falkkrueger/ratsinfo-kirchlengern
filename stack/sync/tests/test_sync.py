@@ -218,3 +218,65 @@ def test_resume_from_cursor(conn):
     paper_calls = [c for c in fake.calls if "/paper" in c]
     assert paper_calls == [f"{BASE}/body/1/paper?page=2"]
     assert db.get_cursor(conn, sid, f"{BASE}/body/1/paper")["next_url"] is None
+
+
+# --- Phase 3: Umwandlung (Docling durch Fake ersetzt) ---------------------------
+
+class FakeConverter:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bool]] = []
+
+    def convert(self, path, force_ocr, page_count):
+        from ratsync.convert import Converted
+        self.calls.append((path, force_ocr))
+        if force_ocr:
+            return Converted(pages=["# Gescannt\n\nText aus OCR"], ocr="full")
+        return Converted(pages=["# Beschluss\n\n| A | B |\n|---|---|\n| 1 | 2 |"], ocr="auto")
+
+
+def test_guess_extension():
+    from ratsync.convert import guess_extension
+    assert guess_extension("application/pdf", "x") == ".pdf"
+    assert guess_extension(None, "Anlage.DOCX") == ".docx"
+
+
+def test_convert_files(conn, tmp_path):
+    from ratsync.convert import convert_files
+    fake = FakeOParl()
+    sid = db.ensure_source(conn, "Test", f"{BASE}/system")
+    source = {"id": sid, "url": f"{BASE}/system", "name": "Test"}
+    client = make_client(fake)
+    run = db.start_run(conn, sid, "objects", None)
+    sync_objects(conn, client, source, run, None)
+    sync_files(conn, client, source, run, max_bytes=10 << 20, tmp_dir=str(tmp_path))
+    db.finish_run(conn, run, "success", {})
+
+    conv = FakeConverter()
+    counts = convert_files(conn, client, conv, tmp_dir=str(tmp_path), max_bytes=10 << 20)
+    assert counts == {"ok": 2, "empty": 0, "error": 0}
+    # Scan (needs_ocr) zuerst und mit voller OCR
+    assert conv.calls[0][1] is True and conv.calls[1][1] is False
+    rows = {r["file_id"]: r for r in conn.execute("SELECT * FROM file_markdown").fetchall()}
+    assert "| A | B |" in rows[f"{BASE}/file/1"]["pages"][0]
+    assert rows[f"{BASE}/file/2"]["ocr"] == "full"
+    assert list(tmp_path.iterdir()) == []
+    # Zweiter Durchlauf: nichts mehr zu tun
+    assert convert_files(conn, client, conv, tmp_dir=str(tmp_path), max_bytes=10 << 20) == \
+        {"ok": 0, "empty": 0, "error": 0}
+    st = db.status_summary(conn)
+    assert {r["status"]: r["n"] for r in st["markdown"]} == {"ok": 2}
+
+
+def test_convert_pauses_while_sync_runs(conn, tmp_path):
+    from ratsync.convert import convert_files
+    sid = db.ensure_source(conn, "Test", f"{BASE}/system")
+    db.start_run(conn, sid, "objects", None)  # läuft noch
+    pauses = []
+
+    def pause():
+        pauses.append(1)
+        conn.execute("UPDATE sync_run SET status = 'success'")
+
+    convert_files(conn, make_client(FakeOParl()), FakeConverter(), tmp_dir=str(tmp_path),
+                  max_bytes=1 << 20, pause=pause)
+    assert pauses == [1]

@@ -1,0 +1,175 @@
+"""Phase 3: Dateien mit Docling in Markdown umwandeln (OCR de/en, Tabellen).
+
+Läuft als eigener Dienst (`ratsync convert`). Die Datei wird erneut geladen,
+umgewandelt und sofort wieder gelöscht; in der DB landet nur Markdown je Seite.
+Während ein Sync-Lauf aktiv ist, pausiert der Dienst, damit nie zwei Prozesse
+gleichzeitig das Ratsinfosystem abfragen.
+"""
+from __future__ import annotations
+
+import logging
+import mimetypes
+import os
+import tempfile
+import time
+from dataclasses import dataclass, field
+
+from . import db
+from .http import FetchError, ThrottledClient
+
+log = logging.getLogger(__name__)
+
+ENGINE = "docling"
+MAX_ATTEMPTS = 3
+
+_EXT = {
+    "application/pdf": ".pdf",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "text/html": ".html",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/tiff": ".tif",
+}
+
+
+def guess_extension(mime_type: str | None, name: str | None) -> str:
+    if mime_type and mime_type.lower() in _EXT:
+        return _EXT[mime_type.lower()]
+    if name and "." in name[-6:]:
+        return "." + name.rsplit(".", 1)[-1].lower()
+    return (mimetypes.guess_extension(mime_type or "") or ".pdf")
+
+
+@dataclass
+class Converted:
+    pages: list[str] = field(default_factory=list)
+    ocr: str = "auto"
+
+    @property
+    def status(self) -> str:
+        return "ok" if any(p.strip() for p in self.pages) else "empty"
+
+
+class DoclingConverter:
+    """Kapselt Docling, damit Tests ohne die schwere Abhängigkeit laufen."""
+
+    def __init__(self, threads: int = 4, chunk_pages: int = 25, artifacts_path: str | None = None):
+        from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions, TableFormerMode
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+
+        self.chunk_pages = chunk_pages
+
+        def make(force_ocr: bool) -> DocumentConverter:
+            opts = PdfPipelineOptions(do_ocr=True, do_table_structure=True)
+            opts.table_structure_options.mode = TableFormerMode.ACCURATE
+            opts.table_structure_options.do_cell_matching = True
+            opts.ocr_options = EasyOcrOptions(lang=["de", "en"], force_full_page_ocr=force_ocr)
+            opts.accelerator_options = AcceleratorOptions(num_threads=threads, device=AcceleratorDevice.CPU)
+            opts.generate_page_images = False
+            opts.generate_picture_images = False
+            if artifacts_path:
+                opts.artifacts_path = artifacts_path
+            return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)})
+
+        self._normal = make(False)
+        self._ocr = make(True)
+
+    def convert(self, path: str, force_ocr: bool, page_count: int | None) -> Converted:
+        conv = self._ocr if force_ocr else self._normal
+        out = Converted(ocr="full" if force_ocr else "auto")
+        if path.endswith(".pdf") and page_count:
+            # In Blöcken umwandeln, damit große Haushaltspläne den Speicher nicht sprengen.
+            for start in range(1, page_count + 1, self.chunk_pages):
+                end = min(page_count, start + self.chunk_pages - 1)
+                doc = conv.convert(path, page_range=(start, end)).document
+                for p in range(start, end + 1):
+                    out.pages.append(doc.export_to_markdown(page_no=p).strip())
+            return out
+        doc = conv.convert(path).document
+        nums = sorted(doc.pages) if doc.pages else []
+        if nums:
+            out.pages = [doc.export_to_markdown(page_no=p).strip() for p in nums]
+        else:  # Formate ohne Seiten (docx, html)
+            out.pages = [doc.export_to_markdown().strip()]
+        return out
+
+
+def _sync_running(conn) -> bool:
+    row = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM sync_run WHERE status = 'running' "
+        "AND started_at > now() - interval '20 hours') AS busy").fetchone()
+    return row["busy"]
+
+
+def convert_files(conn, client: ThrottledClient, converter, *, tmp_dir: str, max_bytes: int,
+                  limit: int | None = None, deadline: float | None = None,
+                  pause=lambda: time.sleep(300)) -> dict[str, int]:
+    """Wandelt offene Dateien aller aktiven Quellen um. Rückgabe: Zähler."""
+    db.ensure_markdown_schema(conn)
+    os.makedirs(tmp_dir, exist_ok=True)
+    counts = {"ok": 0, "empty": 0, "error": 0}
+    done = 0
+    while limit is None or done < limit:
+        if deadline and time.monotonic() > deadline:
+            break
+        if _sync_running(conn):
+            log.info("Sync-Lauf aktiv, Umwandlung pausiert")
+            pause()
+            continue
+        rows = db.files_to_convert(conn, 1, MAX_ATTEMPTS)
+        if not rows:
+            break
+        row = rows[0]
+        counts[_convert_one(conn, client, converter, row, tmp_dir, max_bytes)] += 1
+        done += 1
+    return counts
+
+
+def _convert_one(conn, client, converter, row: dict, tmp_dir: str, max_bytes: int) -> str:
+    url = row["access_url"] or row["download_url"]
+    ext = guess_extension(row["mime_type"], row["name"])
+    fd, path = tempfile.mkstemp(dir=tmp_dir, suffix=ext)
+    os.close(fd)
+    started = time.monotonic()
+    try:
+        client.download(url, path, max_bytes)
+        if ext == ".pdf" and not _is_pdf(path):
+            raise ValueError("Antwort ist kein PDF")
+        res = converter.convert(path, force_ocr=row["text_status"] == "needs_ocr",
+                                page_count=row["page_count"])
+        db.save_markdown(conn, row["source_id"], row["id"], status=res.status,
+                         source_sha256=row["sha256"], engine=ENGINE, ocr=res.ocr, pages=res.pages,
+                         seconds=time.monotonic() - started)
+        log.info("Datei %s: %s, %d Seiten in %.0f s", row["id"], res.status, len(res.pages),
+                 time.monotonic() - started)
+        return res.status
+    except FetchError as exc:
+        _error(conn, row, str(exc), started)
+        if exc.status in (429, 503):
+            raise
+        return "error"
+    except Exception as exc:  # defekte Dateien, Docling-Fehler, Speicher
+        _error(conn, row, f"{type(exc).__name__}: {exc}", started)
+        return "error"
+    finally:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def _error(conn, row, message: str, started: float) -> None:
+    log.warning("Datei %s: %s", row["id"], message)
+    db.save_markdown(conn, row["source_id"], row["id"], status="error", source_sha256=row["sha256"],
+                     engine=ENGINE, ocr=None, pages=None, seconds=time.monotonic() - started,
+                     error=message[:2000])
+
+
+def _is_pdf(path: str) -> bool:
+    with open(path, "rb") as fh:
+        return fh.read(5) == b"%PDF-"

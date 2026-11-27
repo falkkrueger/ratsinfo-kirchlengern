@@ -4,6 +4,7 @@
     ratsync run [--full] [--files-limit N]
     ratsync status
     ratsync daemon                 täglich DAILY_AT, sonntags Vollabgleich
+    ratsync convert [--once] [--limit N]   Dateien mit Docling in Markdown umwandeln
 """
 from __future__ import annotations
 
@@ -126,6 +127,31 @@ def daemon(cfg: Config) -> None:
             log.exception("Lauf fehlgeschlagen")
 
 
+def convert_daemon(cfg: Config, once: bool = False, limit: int | None = None) -> int:
+    from .convert import DoclingConverter, convert_files
+
+    log.info("Lade Docling (CPU, %d Threads)", cfg.docling_threads)
+    converter = DoclingConverter(threads=cfg.docling_threads, chunk_pages=cfg.docling_chunk_pages,
+                                 artifacts_path=cfg.docling_artifacts)
+    while True:
+        conn = db.connect(cfg.database_url)
+        client = _client(cfg)
+        try:
+            counts = convert_files(conn, client, converter, tmp_dir=cfg.tmp_dir,
+                                   max_bytes=cfg.max_file_mb << 20, limit=limit)
+            log.info("Umwandlung: %s", counts)
+        except FetchError as exc:
+            log.warning("Ratsinfo bremst (%s), Pause", exc)
+        except Exception:  # Dienst soll weiterlaufen
+            log.exception("Umwandlung fehlgeschlagen")
+        finally:
+            client.close()
+            conn.close()
+        if once:
+            return 0
+        time.sleep(cfg.convert_idle_minutes * 60)
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="ratsync")
@@ -138,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--files-limit", type=int)
     sub.add_parser("status")
     sub.add_parser("daemon")
+    p_conv = sub.add_parser("convert")
+    p_conv.add_argument("--once", action="store_true")
+    p_conv.add_argument("--limit", type=int)
     args = parser.parse_args(argv)
     cfg = Config()
 
@@ -153,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "daemon":
         daemon(cfg)
+    if args.cmd == "convert":
+        return convert_daemon(cfg, once=args.once, limit=args.limit)
     return 0
 
 

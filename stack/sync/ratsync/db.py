@@ -202,6 +202,80 @@ def touch_file_text(conn, source_id: int, file_id: str, file_modified: dt.dateti
                  "WHERE source_id = %s AND file_id = %s", (file_modified, source_id, file_id))
 
 
+# --- Markdown (Docling) ----------------------------------------------------------
+
+MARKDOWN_SCHEMA = """
+CREATE TABLE IF NOT EXISTS file_markdown (
+    source_id      INTEGER NOT NULL,
+    file_id        TEXT NOT NULL,
+    status         TEXT NOT NULL CHECK (status IN ('ok', 'empty', 'error')),
+    source_sha256  TEXT,                -- file_text.sha256 der umgewandelten Fassung
+    engine         TEXT NOT NULL,
+    ocr            TEXT,                -- 'auto' (nur Bildbereiche) oder 'full'
+    page_count     INTEGER,
+    pages          TEXT[],              -- Markdown je Seite, Index 1 = Seite 1
+    converted_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    seconds        REAL,
+    attempts       INTEGER NOT NULL DEFAULT 1,
+    error          TEXT,
+    PRIMARY KEY (source_id, file_id),
+    FOREIGN KEY (source_id, file_id) REFERENCES oparl_object(source_id, id) ON DELETE CASCADE
+);
+CREATE OR REPLACE VIEW v_markdown_status AS
+SELECT s.name AS source, coalesce(m.status, 'offen') AS status, count(*) AS n
+FROM oparl_object o JOIN source s ON s.id = o.source_id
+JOIN file_text t ON t.source_id = o.source_id AND t.file_id = o.id
+LEFT JOIN file_markdown m ON m.source_id = o.source_id AND m.file_id = o.id
+WHERE o.type = 'File' AND NOT o.deleted AND t.status IN ('ok', 'needs_ocr', 'skipped')
+GROUP BY 1, 2;
+"""
+
+
+def ensure_markdown_schema(conn) -> None:
+    conn.execute(MARKDOWN_SCHEMA)
+
+
+def files_to_convert(conn, limit: int, max_attempts: int = 3) -> list[dict]:
+    """Dateien mit neuem oder geändertem Inhalt; Scans und Nicht-PDFs zuerst."""
+    return conn.execute(
+        """SELECT o.source_id, o.id, o.data->>'accessUrl' AS access_url,
+                  o.data->>'downloadUrl' AS download_url, o.data->>'mimeType' AS mime_type,
+                  o.data->>'name' AS name, t.status AS text_status, t.sha256, t.page_count
+           FROM oparl_object o
+           JOIN source s ON s.id = o.source_id AND s.active
+           JOIN file_text t ON t.source_id = o.source_id AND t.file_id = o.id
+           LEFT JOIN file_markdown m ON m.source_id = o.source_id AND m.file_id = o.id
+           WHERE o.type = 'File' AND NOT o.deleted AND t.status IN ('ok', 'needs_ocr', 'skipped')
+             AND coalesce(o.data->>'accessUrl', o.data->>'downloadUrl') IS NOT NULL
+             AND (m.file_id IS NULL
+                  OR (m.status <> 'error' AND m.source_sha256 IS DISTINCT FROM t.sha256)
+                  OR (m.status = 'error' AND m.attempts < %s))
+           ORDER BY (m.status = 'error') NULLS FIRST,
+                    CASE t.status WHEN 'needs_ocr' THEN 0 WHEN 'skipped' THEN 1 ELSE 2 END,
+                    o.modified DESC NULLS LAST
+           LIMIT %s""", (max_attempts, limit)).fetchall()
+
+
+def save_markdown(conn, source_id: int, file_id: str, *, status: str, source_sha256: str | None,
+                  engine: str, ocr: str | None, pages: list[str] | None, seconds: float | None,
+                  error: str | None = None) -> None:
+    conn.execute(
+        """INSERT INTO file_markdown (source_id, file_id, status, source_sha256, engine, ocr,
+                                      page_count, pages, seconds, error)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+           ON CONFLICT (source_id, file_id) DO UPDATE SET
+             status = EXCLUDED.status, source_sha256 = EXCLUDED.source_sha256,
+             engine = EXCLUDED.engine,
+             ocr = COALESCE(EXCLUDED.ocr, file_markdown.ocr),
+             page_count = COALESCE(EXCLUDED.page_count, file_markdown.page_count),
+             pages = COALESCE(EXCLUDED.pages, file_markdown.pages),
+             converted_at = now(), seconds = EXCLUDED.seconds,
+             attempts = CASE WHEN EXCLUDED.status = 'error' THEN file_markdown.attempts + 1 ELSE 1 END,
+             error = EXCLUDED.error""",
+        (source_id, file_id, status, source_sha256, engine, ocr,
+         len(pages) if pages is not None else None, pages, seconds, error))
+
+
 # --- Status ------------------------------------------------------------------
 
 def status_summary(conn) -> dict:
@@ -216,7 +290,10 @@ def status_summary(conn) -> dict:
            FROM oparl_object o JOIN source s ON s.id = o.source_id
            LEFT JOIN file_text t ON t.source_id = o.source_id AND t.file_id = o.id
            WHERE o.type = 'File' AND NOT o.deleted GROUP BY 1, 2 ORDER BY 1, 2""").fetchall()
-    return {"runs": runs, "counts": counts, "files": files}
+    markdown = []
+    if conn.execute("SELECT to_regclass('v_markdown_status') AS v").fetchone()["v"]:
+        markdown = conn.execute("SELECT * FROM v_markdown_status ORDER BY source, status").fetchall()
+    return {"runs": runs, "counts": counts, "files": files, "markdown": markdown}
 
 
 def dumps(value: Any) -> str:
