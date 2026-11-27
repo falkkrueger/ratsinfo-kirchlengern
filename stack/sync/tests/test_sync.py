@@ -341,3 +341,28 @@ def test_fix_orientation_rotates_pages(tmp_path, monkeypatch):
     assert convert.fix_orientation(str(path)) == [180]
     with pymupdf.open(str(path)) as doc:
         assert doc[0].rotation == 180
+
+
+def test_scan_fallback_tries_all_orientations(tmp_path, monkeypatch):
+    from ratsync import convert
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(_pdf_bytes("x"))
+    monkeypatch.setattr(convert, "detect_rotation", lambda png: 180)  # OSD irrt sich
+    seen = []
+
+    class Fake(convert.DoclingConverter):
+        def __init__(self):
+            pass
+
+        def _convert(self, p, force_ocr, page_count):
+            with pymupdf.open(p) as doc:
+                rot = doc[0].rotation
+            seen.append(rot)
+            # nur die um 90° gedrehte Fassung ist lesbar, die OSD-Fassung leer
+            text = {180: "", 90: "Der Rat beschließt den Haushalt"}.get(rot, "M;t Q ~ 3")
+            return convert.Converted(pages=[text], ocr="full")
+
+    res = Fake().convert(str(path), True, 1)
+    assert res.pages == ["Der Rat beschließt den Haushalt"]
+    assert seen[0] == 180 and 90 in seen
+    assert not (tmp_path / "scan.pdf.orig").exists()

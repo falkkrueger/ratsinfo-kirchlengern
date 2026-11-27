@@ -185,18 +185,34 @@ class DoclingConverter:
     def convert(self, path: str, force_ocr: bool, page_count: int | None) -> Converted:
         if not (force_ocr and path.endswith(".pdf")):
             return self._convert(path, force_ocr, page_count)
-        # Scans: Seitenlage vorab mit Tesseract-OSD korrigieren (auch 180°)
-        fix_orientation(path)
-        best = self._convert(path, True, page_count)
-        q = best.quality
-        if q is not None and q < RETRY_QUALITY:
-            # Rückfall: OSD hat sich geirrt oder nichts erkannt -> auf den Kopf gestellt nochmal
-            rotate_all(path, 180)
-            alt = self._convert(path, True, page_count)
-            if (alt.quality or 0) > q:
-                log.info("%s: um 180° gedreht besser (%.2f statt %.2f)", path, alt.quality, q)
-                best = alt
-        return best
+        # Scans: Seitenlage vorab mit Tesseract-OSD korrigieren, Original aufheben
+        import shutil
+
+        orig = path + ".orig"
+        shutil.copyfile(path, orig)
+        try:
+            osd = fix_orientation(path)
+            best, best_deg = self._convert(path, True, page_count), ("osd" if any(osd) else 0)
+            tried = {0} if not any(osd) else set()
+            for deg in (0, 90, 180, 270):
+                if _score(best) >= RETRY_QUALITY:
+                    break
+                if deg in tried:
+                    continue
+                # Rückfall: OSD unsicher oder falsch -> alle Lagen probieren, das Beste zählt
+                shutil.copyfile(orig, path)
+                if deg:
+                    rotate_all(path, deg)
+                alt = self._convert(path, True, page_count)
+                tried.add(deg)
+                if _score(alt) > _score(best):
+                    best, best_deg = alt, deg
+            if best_deg not in (0, "osd"):
+                log.info("%s: Lage %s° ergab die beste Qualität (%.2f)", path, best_deg, best.quality)
+            return best
+        finally:
+            if os.path.exists(orig):
+                os.remove(orig)
 
     def _convert(self, path: str, force_ocr: bool, page_count: int | None) -> Converted:
         conv = self._build(force_ocr)
@@ -219,11 +235,17 @@ class DoclingConverter:
 
 
 RETRY_QUALITY = 0.7
+
+
+def _score(res: "Converted") -> float:
+    q = res.quality
+    return -1.0 if q is None else q
+
 _OSD_ROTATE = re.compile(r"Rotate:\s*(\d+)")
 _OSD_CONF = re.compile(r"Orientation confidence:\s*([\d.]+)")
 
 
-def detect_rotation(png: bytes, min_conf: float = 1.5) -> int:
+def detect_rotation(png: bytes, min_conf: float = 2.0) -> int:
     """Grad im Uhrzeigersinn, um die Seite aufzurichten (0, 90, 180, 270); 0 wenn unsicher."""
     import subprocess
 
