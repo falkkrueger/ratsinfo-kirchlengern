@@ -55,34 +55,57 @@ class Converted:
 
 
 class DoclingConverter:
-    """Kapselt Docling, damit Tests ohne die schwere Abhängigkeit laufen."""
+    """Kapselt Docling, damit Tests ohne die schwere Abhängigkeit laufen.
 
-    def __init__(self, threads: int = 4, chunk_pages: int = 25, artifacts_path: str | None = None):
+    Speichersparend: Es ist immer nur eine Pipeline geladen (normal oder volle OCR),
+    alle Stufen arbeiten seitenweise (Batchgröße 1).
+    """
+
+    def __init__(self, threads: int = 4, chunk_pages: int = 25, artifacts_path: str | None = None,
+                 table_mode: str = "accurate", ocr_scale: float = 2.0):
+        self.chunk_pages = chunk_pages
+        self.threads = threads
+        self.artifacts_path = artifacts_path
+        self.table_mode = table_mode
+        self.ocr_scale = ocr_scale
+        self._mode: bool | None = None
+        self._conv = None
+        self._build(False)  # Optionen früh prüfen; Modelle lädt Docling erst bei Bedarf
+
+    def _build(self, force_ocr: bool):
+        import gc
+
         from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
         from docling.datamodel.base_models import InputFormat
         from docling.datamodel.pipeline_options import EasyOcrOptions, PdfPipelineOptions, TableFormerMode
+        from docling.datamodel.settings import settings
         from docling.document_converter import DocumentConverter, PdfFormatOption
 
-        self.chunk_pages = chunk_pages
-
-        def make(force_ocr: bool) -> DocumentConverter:
-            opts = PdfPipelineOptions(do_ocr=True, do_table_structure=True)
-            opts.table_structure_options.mode = TableFormerMode.ACCURATE
-            opts.table_structure_options.do_cell_matching = True
-            opts.ocr_options = EasyOcrOptions(lang=["de", "en"], force_full_page_ocr=force_ocr,
-                                              download_enabled=not artifacts_path)
-            opts.accelerator_options = AcceleratorOptions(num_threads=threads, device=AcceleratorDevice.CPU)
-            opts.generate_page_images = False
-            opts.generate_picture_images = False
-            if artifacts_path:
-                opts.artifacts_path = artifacts_path
-            return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)})
-
-        self._normal = make(False)
-        self._ocr = make(True)
+        if self._mode is force_ocr and self._conv is not None:
+            return self._conv
+        self._conv = None
+        gc.collect()
+        settings.perf.page_batch_size = 1
+        opts = PdfPipelineOptions(do_ocr=True, do_table_structure=True)
+        opts.table_structure_options.mode = (TableFormerMode.FAST if self.table_mode == "fast"
+                                             else TableFormerMode.ACCURATE)
+        opts.table_structure_options.do_cell_matching = True
+        opts.ocr_options = EasyOcrOptions(lang=["de", "en"], force_full_page_ocr=force_ocr,
+                                          scale=self.ocr_scale, download_enabled=not self.artifacts_path)
+        opts.accelerator_options = AcceleratorOptions(num_threads=self.threads, device=AcceleratorDevice.CPU)
+        opts.images_scale = 1.0
+        opts.generate_page_images = False
+        opts.generate_picture_images = False
+        opts.ocr_batch_size = opts.layout_batch_size = opts.table_batch_size = 1
+        opts.queue_max_size = 2
+        if self.artifacts_path:
+            opts.artifacts_path = self.artifacts_path
+        self._conv = DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)})
+        self._mode = force_ocr
+        return self._conv
 
     def convert(self, path: str, force_ocr: bool, page_count: int | None) -> Converted:
-        conv = self._ocr if force_ocr else self._normal
+        conv = self._build(force_ocr)
         out = Converted(ocr="full" if force_ocr else "auto")
         if path.endswith(".pdf") and page_count:
             # In Blöcken umwandeln, damit große Haushaltspläne den Speicher nicht sprengen.

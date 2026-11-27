@@ -132,7 +132,8 @@ def convert_daemon(cfg: Config, once: bool = False, limit: int | None = None) ->
 
     log.info("Lade Docling (CPU, %d Threads)", cfg.docling_threads)
     converter = DoclingConverter(threads=cfg.docling_threads, chunk_pages=cfg.docling_chunk_pages,
-                                 artifacts_path=cfg.docling_artifacts)
+                                 artifacts_path=cfg.docling_artifacts, table_mode=cfg.docling_table_mode,
+                                 ocr_scale=cfg.docling_ocr_scale)
     while True:
         conn = db.connect(cfg.database_url)
         client = _client(cfg)

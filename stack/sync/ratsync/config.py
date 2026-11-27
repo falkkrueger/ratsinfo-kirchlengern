@@ -35,4 +35,6 @@ class Config:
     docling_threads: int = field(default_factory=lambda: _int("DOCLING_THREADS", 4))
     docling_chunk_pages: int = field(default_factory=lambda: _int("DOCLING_CHUNK_PAGES", 25))
     docling_artifacts: str | None = field(default_factory=lambda: os.environ.get("DOCLING_ARTIFACTS_PATH"))
+    docling_table_mode: str = field(default_factory=lambda: os.environ.get("DOCLING_TABLE_MODE", "accurate"))
+    docling_ocr_scale: float = field(default_factory=lambda: _float("DOCLING_OCR_SCALE", 2.0))
     convert_idle_minutes: int = field(default_factory=lambda: _int("CONVERT_IDLE_MINUTES", 30))

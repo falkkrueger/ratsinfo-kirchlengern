@@ -56,6 +56,8 @@ services:
       USER_AGENT: ${USER_AGENT:-ratsinfo-rag/0.1 (OParl-Sync)}
       DOCLING_THREADS: ${DOCLING_THREADS:-4}
       OMP_NUM_THREADS: ${DOCLING_THREADS:-4}
+      DOCLING_TABLE_MODE: ${DOCLING_TABLE_MODE:-accurate}
+      DOCLING_OCR_SCALE: ${DOCLING_OCR_SCALE:-2.0}
     tmpfs:
       - /tmp/ratsync:size=512m,uid=10001
     # Andere Dienste auf dem Host (Ollama, ComfyUI) nicht ausbremsen
