@@ -280,3 +280,23 @@ def test_convert_pauses_while_sync_runs(conn, tmp_path):
     convert_files(conn, make_client(FakeOParl()), FakeConverter(), tmp_dir=str(tmp_path),
                   max_bytes=1 << 20, pause=pause)
     assert pauses == [1]
+
+
+def test_convert_stops_after_error_streak(conn, tmp_path, monkeypatch):
+    from ratsync import convert
+    fake = FakeOParl()
+    sid = db.ensure_source(conn, "Test", f"{BASE}/system")
+    source = {"id": sid, "url": f"{BASE}/system", "name": "Test"}
+    client = make_client(fake)
+    run = db.start_run(conn, sid, "objects", None)
+    sync_objects(conn, client, source, run, None)
+    sync_files(conn, client, source, run, max_bytes=10 << 20, tmp_dir=str(tmp_path))
+    db.finish_run(conn, run, "success", {})
+
+    class Broken:
+        def convert(self, *a, **k):
+            raise PermissionError("kaputt")
+
+    monkeypatch.setattr(convert, "MAX_CONSECUTIVE_ERRORS", 2)
+    with pytest.raises(RuntimeError):
+        convert.convert_files(conn, client, Broken(), tmp_dir=str(tmp_path), max_bytes=10 << 20)

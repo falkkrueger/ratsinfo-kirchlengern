@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 
 ENGINE = "docling"
 MAX_ATTEMPTS = 3
+MAX_CONSECUTIVE_ERRORS = 5  # danach ist eher Docling kaputt als die Dateien
 
 _EXT = {
     "application/pdf": ".pdf",
@@ -68,7 +69,8 @@ class DoclingConverter:
             opts = PdfPipelineOptions(do_ocr=True, do_table_structure=True)
             opts.table_structure_options.mode = TableFormerMode.ACCURATE
             opts.table_structure_options.do_cell_matching = True
-            opts.ocr_options = EasyOcrOptions(lang=["de", "en"], force_full_page_ocr=force_ocr)
+            opts.ocr_options = EasyOcrOptions(lang=["de", "en"], force_full_page_ocr=force_ocr,
+                                              download_enabled=not artifacts_path)
             opts.accelerator_options = AcceleratorOptions(num_threads=threads, device=AcceleratorDevice.CPU)
             opts.generate_page_images = False
             opts.generate_picture_images = False
@@ -114,6 +116,7 @@ def convert_files(conn, client: ThrottledClient, converter, *, tmp_dir: str, max
     os.makedirs(tmp_dir, exist_ok=True)
     counts = {"ok": 0, "empty": 0, "error": 0}
     done = 0
+    streak = 0
     while limit is None or done < limit:
         if deadline and time.monotonic() > deadline:
             break
@@ -125,8 +128,12 @@ def convert_files(conn, client: ThrottledClient, converter, *, tmp_dir: str, max
         if not rows:
             break
         row = rows[0]
-        counts[_convert_one(conn, client, converter, row, tmp_dir, max_bytes)] += 1
+        result = _convert_one(conn, client, converter, row, tmp_dir, max_bytes)
+        counts[result] += 1
         done += 1
+        streak = streak + 1 if result == "error" else 0
+        if streak >= MAX_CONSECUTIVE_ERRORS:
+            raise RuntimeError(f"{streak} Fehler in Folge, Umwandlung angehalten (siehe file_markdown.error)")
     return counts
 
 
