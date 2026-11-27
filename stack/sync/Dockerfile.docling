@@ -1,7 +1,7 @@
 # Phase 3: Docling-Umwandlung (nur CPU). Großes Image (~3 GB) wegen PyTorch und Modellen.
 FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
-    HOME=/home/ratsync HF_HOME=/home/ratsync/.cache/huggingface DOCLING_ARTIFACTS_PATH=/opt/docling-models OMP_NUM_THREADS=4
+    HOME=/home/ratsync EASYOCR_MODULE_PATH=/home/ratsync/.EasyOCR HF_HOME=/home/ratsync/.cache/huggingface DOCLING_ARTIFACTS_PATH=/opt/docling-models OMP_NUM_THREADS=4
 RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
@@ -13,7 +13,9 @@ RUN pip install --no-cache-dir ".[docling]"
 # Modelle (Layout, Tabellen, EasyOCR) ins Image legen, damit zur Laufzeit nichts nachgeladen wird
 RUN docling-tools models download -o /opt/docling-models layout tableformer easyocr \
     && useradd --system --create-home --home-dir /home/ratsync --uid 10001 ratsync && mkdir -p /tmp/ratsync && chown ratsync /tmp/ratsync \
-    && chmod -R a+rX /opt/docling-models
+    && mkdir -p /home/ratsync/.EasyOCR/model /home/ratsync/.EasyOCR/user_network \
+    && cp -a /opt/docling-models/EasyOcr/. /home/ratsync/.EasyOCR/model/ \
+    && chown -R ratsync /home/ratsync && chmod -R a+rX /opt/docling-models
 USER ratsync
 ENTRYPOINT ["ratsync"]
 CMD ["convert"]
