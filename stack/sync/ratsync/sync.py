@@ -67,6 +67,11 @@ def _walk_list(conn, client: ThrottledClient, source_id: int, list_url: str, run
             if exc.status == 404 and "modified_since=" in url:
                 log.info("%s: keine Änderungen seit %s", list_url, since)
                 items, nxt = [], None
+            elif exc.status == 400 and "modified_since=" in url:
+                # manche Listen (location) lehnen modified_since ab: ganze Liste holen
+                log.info("%s: modified_since abgelehnt, hole die ganze Liste", list_url)
+                url = list_url
+                continue
             else:
                 raise
         with conn.transaction():

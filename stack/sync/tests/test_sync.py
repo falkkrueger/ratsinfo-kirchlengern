@@ -69,12 +69,18 @@ class FakeOParl:
         if path.endswith("/body"):
             return j({"data": [{"id": f"{BASE}/body/1", "type": T + "Body", "name": "Testgemeinde",
                                 "paper": f"{BASE}/body/1/paper", "person": f"{BASE}/body/1/person",
-                                "legislativeTermList": f"{BASE}/body/1/legislativeterm"}],
+                                "legislativeTermList": f"{BASE}/body/1/legislativeterm",
+                                "locationList": f"{BASE}/body/1/location"}],
                       "links": {}})
         if path.endswith("/body/1/paper"):
             if page == 1:
                 return j({"data": [self.paper(1)], "links": {"next": with_query(url, page="2")}})
             return j({"data": [self.paper(2)] if self.include_paper_2 else [], "links": {}})
+        if path.endswith("/body/1/location"):
+            if "modified_since" in q:
+                return httpx.Response(400, text="Bad Request")
+            return j({"data": [{"id": f"{BASE}/location/1", "type": T + "Location", "description": "Rathaus"}],
+                      "links": {}})
         if path.endswith("/body/1/legislativeterm"):
             return j([])  # SD.NET RIM liefert leere Listen als nacktes Array
         if path.endswith("/body/1/person"):
@@ -175,7 +181,7 @@ def test_full_then_incremental_sync(conn, tmp_path):
     stats, problems = sync_objects(conn, client, source, run1, None)
     assert problems == []
     counts = {r["type"]: r["active"] for r in conn.execute("SELECT * FROM v_counts").fetchall()}
-    assert counts == {"System": 1, "Body": 1, "Paper": 2, "Person": 1, "File": 2}
+    assert counts == {"System": 1, "Body": 1, "Paper": 2, "Person": 1, "File": 2, "Location": 1}
     # eingebettete Datei ist als embedded markiert
     assert conn.execute("SELECT embedded FROM oparl_object WHERE id = %s", (f"{BASE}/file/1",)).fetchone()["embedded"]
 
@@ -381,7 +387,7 @@ def test_modified_since_404_means_no_changes(conn):
     fake.person_404_when_unchanged = True
     run = db.start_run(conn, sid, "objects", None)
     stats, problems = sync_objects(conn, client, source, run, dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc))
-    assert problems == []
+    assert problems == []  # 404 (person) und 400 (location) bei modified_since sind kein Fehler
     assert conn.execute("SELECT count(*) AS n FROM v_person").fetchone()["n"] == 1
 
 
