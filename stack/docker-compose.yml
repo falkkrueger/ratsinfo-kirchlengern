@@ -66,5 +66,24 @@ services:
     mem_limit: ${DOCLING_MEM_LIMIT:-4g}
     command: ["convert"]
 
+  # Phase 4: Markdown in Abschnitte zerlegen und per OpenRouter einbetten
+  embed:
+    build: ./sync
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://ratsinfo:${POSTGRES_PASSWORD}@db:5432/ratsinfo
+      TZ: Europe/Berlin
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      EMBED_MODEL: ${EMBED_MODEL:-baai/bge-m3}
+      EMBED_DIM: ${EMBED_DIM:-1024}
+      EMBED_SEND_DIM: ${EMBED_SEND_DIM:-}
+      EMBED_BATCH: ${EMBED_BATCH:-64}
+    cpus: 1
+    mem_limit: 512m
+    command: ["embed"]
+
 volumes:
   pgdata:

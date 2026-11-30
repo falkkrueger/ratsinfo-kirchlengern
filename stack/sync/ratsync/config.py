@@ -39,3 +39,13 @@ class Config:
     docling_ocr_scale: float = field(default_factory=lambda: _float("DOCLING_OCR_SCALE", 2.0))
     docling_ocr_engine: str = field(default_factory=lambda: os.environ.get("DOCLING_OCR_ENGINE", "tesseract"))
     convert_idle_minutes: int = field(default_factory=lambda: _int("CONVERT_IDLE_MINUTES", 30))
+    # Phase 4: Abschnitte + Einbettungen (OpenRouter)
+    openrouter_api_key: str | None = field(default_factory=lambda: os.environ.get("OPENROUTER_API_KEY"))
+    embed_base_url: str = field(default_factory=lambda: os.environ.get(
+        "EMBED_BASE_URL", "https://openrouter.ai/api/v1"))
+    embed_model: str = field(default_factory=lambda: os.environ.get("EMBED_MODEL", "baai/bge-m3"))
+    embed_dim: int = field(default_factory=lambda: _int("EMBED_DIM", 1024))
+    # nur Modelle mit wählbarer Dimension (openai/text-embedding-3-*) bekommen den Parameter
+    embed_send_dim: bool = field(default_factory=lambda: os.environ.get("EMBED_SEND_DIM", "") in ("1", "true"))
+    embed_batch: int = field(default_factory=lambda: _int("EMBED_BATCH", 64))
+    embed_idle_minutes: int = field(default_factory=lambda: _int("EMBED_IDLE_MINUTES", 15))

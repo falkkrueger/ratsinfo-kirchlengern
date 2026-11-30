@@ -153,6 +153,66 @@ def convert_daemon(cfg: Config, once: bool = False, limit: int | None = None) ->
         time.sleep(cfg.convert_idle_minutes * 60)
 
 
+def _embed_client(cfg: Config):
+    from .embed import EmbeddingClient
+
+    if not cfg.openrouter_api_key:
+        raise SystemExit("OPENROUTER_API_KEY fehlt")
+    return EmbeddingClient(cfg.openrouter_api_key, cfg.embed_model, base_url=cfg.embed_base_url,
+                           dimensions=cfg.embed_dim if cfg.embed_send_dim else None)
+
+
+def embed_daemon(cfg: Config, once: bool = False, limit: int | None = None) -> int:
+    from .embed import chunk_pending_files, embed_pending
+
+    conn = db.connect(cfg.database_url)
+    try:
+        db.ensure_chunk_schema(conn, cfg.embed_dim)
+    finally:
+        conn.close()
+    client = _embed_client(cfg)
+    try:
+        while True:
+            conn = db.connect(cfg.database_url)
+            try:
+                files = 0
+                while n := chunk_pending_files(conn, limit=200):
+                    files += n
+                tokens = client.tokens
+                done = embed_pending(conn, client, batch=cfg.embed_batch, limit=limit)
+                log.info("Einbettung: %d Dateien zerlegt, %d Abschnitte eingebettet, %d Tokens",
+                         files, done, client.tokens - tokens)
+            except Exception:  # Dienst soll weiterlaufen
+                log.exception("Einbettung fehlgeschlagen")
+                if once:
+                    return 1
+            finally:
+                conn.close()
+            if once:
+                return 0
+            time.sleep(cfg.embed_idle_minutes * 60)
+    finally:
+        client.close()
+
+
+def search_cmd(cfg: Config, question: str, k: int) -> int:
+    from .embed import search
+
+    client = _embed_client(cfg)
+    try:
+        with db.connect(cfg.database_url) as conn:
+            for i, h in enumerate(search(conn, client, question, k=k), start=1):
+                ctx = h.get("ctx") or {}
+                title = " · ".join(str(x) for x in (ctx.get("kind"), ctx.get("parent_title"),
+                                                     ctx.get("reference"), ctx.get("date")) if x)
+                print(f"{i}. [{h['score']:.4f} v={h['vec_rank']} t={h['text_rank']}] {title}")
+                print(f"   {ctx.get('file_name') or ''}, S. {h['page']}  {h['link'] or ''}")
+                print("   " + " ".join(h["text"].split())[:300])
+    finally:
+        client.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="ratsync")
@@ -168,6 +228,12 @@ def main(argv: list[str] | None = None) -> int:
     p_conv = sub.add_parser("convert")
     p_conv.add_argument("--once", action="store_true")
     p_conv.add_argument("--limit", type=int)
+    p_emb = sub.add_parser("embed")
+    p_emb.add_argument("--once", action="store_true")
+    p_emb.add_argument("--limit", type=int)
+    p_search = sub.add_parser("search")
+    p_search.add_argument("question")
+    p_search.add_argument("-k", type=int, default=8)
     args = parser.parse_args(argv)
     cfg = Config()
 
@@ -185,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
         daemon(cfg)
     if args.cmd == "convert":
         return convert_daemon(cfg, once=args.once, limit=args.limit)
+    if args.cmd == "embed":
+        return embed_daemon(cfg, once=args.once, limit=args.limit)
+    if args.cmd == "search":
+        return search_cmd(cfg, args.question, args.k)
     return 0
 
 

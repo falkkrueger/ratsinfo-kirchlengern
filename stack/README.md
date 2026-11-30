@@ -53,3 +53,20 @@ wird danach gelöscht. Scans und Nicht-PDFs kommen zuerst dran.
 - Pausiert, solange ein Sync-Lauf aktiv ist, damit nie zwei Prozesse das Ratsinfo abfragen.
 - Stand: `docker compose run --rm sync status` (Abschnitt `markdown`).
 - Probelauf: `docker compose run --rm docling convert --once --limit 3`.
+
+## Phase 4: Abschnitte, Einbettungen, hybride Suche
+
+Der Dienst `embed` zerlegt jedes Docling-Markdown je Seite in Abschnitte von etwa 1000 Zeichen
+(Tabelle `chunk`, Fortschritt in `chunk_state`). Jeder Abschnitt wird zusammen mit dem Kontext
+seines Vorgangs (Vorlage/Sitzung/TOP, Aktenzeichen, Datum, Dateiname) über OpenRouter eingebettet
+(`EMBED_MODEL`, Standard `baai/bge-m3`, 1024 Dimensionen). Neue oder neu umgewandelte Dateien werden
+automatisch nachgezogen; gelöschte verschwinden aus dem Index.
+
+Suche: Vektor (Cosinus, HNSW) plus deutscher Volltext, zusammengeführt per Reciprocal Rank Fusion.
+Jeder Treffer trägt den Link ins Ratsinfo (`ctx.web`) und den Link aufs Dokument mit Seite.
+
+    docker compose up -d --build embed
+    docker compose exec embed ratsync search "Was wurde 2024 zum Radweg beschlossen?"
+    docker compose exec db psql -U ratsinfo -c "SELECT * FROM v_embed_status"
+
+Modellwechsel: `EMBED_MODEL`/`EMBED_DIM` ändern, `TRUNCATE chunk_state CASCADE`, Dienst neu bauen.

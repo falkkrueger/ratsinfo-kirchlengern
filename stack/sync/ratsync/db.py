@@ -281,6 +281,192 @@ def save_markdown(conn, source_id: int, file_id: str, *, status: str, source_sha
          len(pages) if pages is not None else None, pages, seconds, error, quality))
 
 
+# --- Abschnitte und Einbettungen (Phase 4) ----------------------------------------
+
+def _ref(e: str) -> str:
+    """OParl-Verweis in einem JSONB-Element: URL-String oder eingebettetes Objekt."""
+    return f"CASE jsonb_typeof({e}) WHEN 'string' THEN {e} #>> '{{}}' ELSE {e} ->> 'id' END"
+
+
+FILE_PARENT_VIEW = f"""
+CREATE OR REPLACE VIEW v_file_parent AS
+WITH refs AS (
+    SELECT o.source_id, o.id AS parent_id, o.type AS parent_type, {_ref('f.e')} AS file_id
+    FROM oparl_object o
+    CROSS JOIN LATERAL (
+        SELECT o.data->'mainFile' AS e
+        UNION ALL SELECT o.data->'invitation'
+        UNION ALL SELECT o.data->'resultsProtocol'
+        UNION ALL SELECT o.data->'verbatimProtocol'
+        UNION ALL SELECT o.data->'resolutionFile'
+        UNION ALL SELECT jsonb_array_elements(CASE jsonb_typeof(o.data->'auxiliaryFile')
+                         WHEN 'array' THEN o.data->'auxiliaryFile' ELSE '[]'::jsonb END)
+    ) f
+    WHERE o.type IN ('Paper', 'Meeting', 'AgendaItem') AND NOT o.deleted
+      AND f.e IS NOT NULL AND jsonb_typeof(f.e) IN ('string', 'object')
+)
+SELECT DISTINCT ON (r.source_id, r.file_id)
+       r.source_id, r.file_id, r.parent_id, r.parent_type,
+       CASE r.parent_type
+         WHEN 'AgendaItem' THEN concat_ws(' · ', m.data->>'name',
+              nullif(concat_ws(' ', 'TOP ' || (p.data->>'number'), p.data->>'name'), ''))
+         ELSE p.data->>'name' END AS parent_title,
+       p.data->>'reference' AS reference,
+       coalesce(p.data->>'paperType', CASE r.parent_type WHEN 'Meeting' THEN 'Sitzung'
+                                                        WHEN 'AgendaItem' THEN 'Tagesordnungspunkt' END) AS kind,
+       coalesce((p.data->>'date')::date, (p.data->>'start')::timestamptz::date,
+                (m.data->>'start')::timestamptz::date) AS date,
+       coalesce(p.data->>'web', m.data->>'web') AS web
+FROM refs r
+JOIN oparl_object p ON p.source_id = r.source_id AND p.id = r.parent_id
+LEFT JOIN oparl_object m ON r.parent_type = 'AgendaItem' AND m.source_id = r.source_id
+                         AND m.id = p.data->>'meeting'
+WHERE r.file_id IS NOT NULL
+ORDER BY r.source_id, r.file_id,
+         CASE r.parent_type WHEN 'Paper' THEN 0 WHEN 'AgendaItem' THEN 1 ELSE 2 END, r.parent_id;
+"""
+
+
+def chunk_schema(dim: int) -> str:
+    return f"""
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE IF NOT EXISTS chunk_state (
+    source_id     INTEGER NOT NULL,
+    file_id       TEXT NOT NULL,
+    converted_at  TIMESTAMPTZ NOT NULL,     -- Fassung von file_markdown, aus der zerlegt wurde
+    chunks        INTEGER NOT NULL,
+    ctx           JSONB NOT NULL,           -- Vorgang: Titel, Az., Datum, Link, Dateiname
+    chunked_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (source_id, file_id),
+    FOREIGN KEY (source_id, file_id) REFERENCES oparl_object(source_id, id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS chunk (
+    id            BIGSERIAL PRIMARY KEY,
+    source_id     INTEGER NOT NULL,
+    file_id       TEXT NOT NULL,
+    page          INTEGER NOT NULL,
+    chunk_no      INTEGER NOT NULL,
+    heading       TEXT,
+    text          TEXT NOT NULL,
+    embedding     vector({dim}),
+    model         TEXT,
+    embedded_at   TIMESTAMPTZ,
+    tsv           tsvector GENERATED ALWAYS AS
+                  (to_tsvector('german', coalesce(heading, '') || ' ' || text)) STORED,
+    FOREIGN KEY (source_id, file_id) REFERENCES chunk_state(source_id, file_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS chunk_file_idx ON chunk (source_id, file_id);
+CREATE INDEX IF NOT EXISTS chunk_pending_idx ON chunk (id) WHERE embedding IS NULL;
+CREATE INDEX IF NOT EXISTS chunk_tsv_idx ON chunk USING gin (tsv);
+CREATE INDEX IF NOT EXISTS chunk_embedding_idx ON chunk USING hnsw (embedding vector_cosine_ops);
+""" + FILE_PARENT_VIEW + """
+CREATE OR REPLACE VIEW v_embed_status AS
+SELECT s.name AS source, count(DISTINCT (c.source_id, c.file_id)) AS files, count(*) AS chunks,
+       count(*) FILTER (WHERE c.embedding IS NOT NULL) AS embedded, max(c.embedded_at) AS last_embedded
+FROM chunk c JOIN source s ON s.id = c.source_id GROUP BY 1;
+"""
+
+
+def ensure_chunk_schema(conn, dim: int) -> None:
+    """Legt die Tabellen an. Bricht ab, wenn die Spalte schon mit anderer Dimension existiert."""
+    row = conn.execute(
+        """SELECT format_type(a.atttypid, a.atttypmod) AS t FROM pg_attribute a
+           WHERE a.attrelid = to_regclass('chunk') AND a.attname = 'embedding'""").fetchone()
+    if row and row["t"] != f"vector({dim})":
+        raise RuntimeError(f"chunk.embedding ist {row['t']}, EMBED_DIM={dim} passt nicht. "
+                           "Modellwechsel: Tabelle chunk leeren und neu einbetten.")
+    conn.execute(chunk_schema(dim))
+
+
+def files_to_chunk(conn, limit: int) -> list[dict]:
+    """Dateien, deren Markdown neu ist oder sich seit dem letzten Zerlegen geändert hat."""
+    return conn.execute(
+        """SELECT m.source_id, m.file_id, m.converted_at,
+                  CASE WHEN m.status = 'ok' AND NOT o.deleted THEN m.pages END AS pages,
+                  o.data->>'name' AS file_name, o.data->>'accessUrl' AS access_url,
+                  (o.data->>'date')::date AS file_date
+           FROM file_markdown m
+           JOIN oparl_object o ON o.source_id = m.source_id AND o.id = m.file_id
+           LEFT JOIN chunk_state c ON c.source_id = m.source_id AND c.file_id = m.file_id
+           WHERE (m.status = 'ok' AND NOT o.deleted
+                  AND (c.file_id IS NULL OR c.converted_at <> m.converted_at))
+              OR (c.chunks > 0 AND (m.status <> 'ok' OR o.deleted))
+           ORDER BY m.converted_at
+           LIMIT %s""", (limit,)).fetchall()
+
+
+def file_context(conn, source_id: int, file_id: str) -> dict:
+    return conn.execute(
+        """SELECT parent_id, parent_type, parent_title, reference, kind, date, web
+           FROM v_file_parent WHERE source_id = %s AND file_id = %s""",
+        (source_id, file_id)).fetchone() or {}
+
+
+def replace_chunks(conn, source_id: int, file_id: str, converted_at, chunks, ctx: dict) -> None:
+    """Ersetzt alle Abschnitte einer Datei (eine Transaktion beim Aufrufer)."""
+    conn.execute("DELETE FROM chunk WHERE source_id = %s AND file_id = %s", (source_id, file_id))
+    conn.execute(
+        """INSERT INTO chunk_state (source_id, file_id, converted_at, chunks, ctx)
+           VALUES (%s, %s, %s, %s, %s)
+           ON CONFLICT (source_id, file_id) DO UPDATE SET converted_at = EXCLUDED.converted_at,
+             chunks = EXCLUDED.chunks, ctx = EXCLUDED.ctx, chunked_at = now()""",
+        (source_id, file_id, converted_at, len(chunks), Jsonb(ctx, dumps=lambda v: json.dumps(v, default=str))))
+    if chunks:
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO chunk (source_id, file_id, page, chunk_no, heading, text)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                [(source_id, file_id, c.page, c.chunk_no, c.heading, c.text) for c in chunks])
+
+
+def chunks_to_embed(conn, limit: int) -> list[dict]:
+    return conn.execute(
+        """SELECT c.id, c.heading, c.text, s.ctx
+           FROM chunk c JOIN chunk_state s ON s.source_id = c.source_id AND s.file_id = c.file_id
+           WHERE c.embedding IS NULL ORDER BY c.id LIMIT %s""", (limit,)).fetchall()
+
+
+def vector_literal(vec) -> str:
+    return "[" + ",".join(repr(float(x)) for x in vec) + "]"
+
+
+def set_embedding(conn, chunk_id: int, vec, model: str) -> None:
+    conn.execute("UPDATE chunk SET embedding = %s::vector, model = %s, embedded_at = now() "
+                 "WHERE id = %s", (vector_literal(vec), model, chunk_id))
+
+
+def hybrid_search(conn, vec, question: str, k: int = 8, candidates: int = 40,
+                  rrf_k: int = 60) -> list[dict]:
+    """Vektor- und Volltextsuche, zusammengeführt per Reciprocal Rank Fusion."""
+    conn.execute("SET hnsw.ef_search = %d" % max(40, int(candidates)))
+    return conn.execute(
+        """WITH v AS (
+               SELECT id, row_number() OVER (ORDER BY d) AS r FROM (
+                   SELECT c.id, c.embedding <=> %(vec)s::vector AS d FROM chunk c
+                   WHERE c.embedding IS NOT NULL
+                   ORDER BY c.embedding <=> %(vec)s::vector LIMIT %(n)s) x),
+           t AS (
+               SELECT id, row_number() OVER (ORDER BY rank DESC) AS r FROM (
+                   SELECT c.id, ts_rank_cd(c.tsv, q) AS rank
+                   FROM chunk c, to_tsquery('german', replace(plainto_tsquery('german', %(q)s)::text, ' & ', ' | ')) q
+                   WHERE c.tsv @@ q ORDER BY rank DESC LIMIT %(n)s) y),
+           f AS (
+               SELECT id, sum(1.0 / (%(rrf)s + r)) AS score,
+                      min(r) FILTER (WHERE src = 'v') AS vec_rank,
+                      min(r) FILTER (WHERE src = 't') AS text_rank
+               FROM (SELECT id, r, 'v' AS src FROM v UNION ALL SELECT id, r, 't' FROM t) u
+               GROUP BY id)
+           SELECT f.score, f.vec_rank, f.text_rank, c.id, c.page, c.heading, c.text,
+                  src.name AS source, st.ctx,
+                  o.data->>'accessUrl' AS file_url
+           FROM f JOIN chunk c ON c.id = f.id
+           JOIN chunk_state st ON st.source_id = c.source_id AND st.file_id = c.file_id
+           JOIN oparl_object o ON o.source_id = c.source_id AND o.id = c.file_id AND NOT o.deleted
+           JOIN source src ON src.id = c.source_id
+           ORDER BY f.score DESC LIMIT %(k)s""",
+        {"vec": vector_literal(vec), "q": question, "n": candidates, "rrf": rrf_k, "k": k}).fetchall()
+
+
 # --- Status ------------------------------------------------------------------
 
 def status_summary(conn) -> dict:
@@ -298,7 +484,11 @@ def status_summary(conn) -> dict:
     markdown = []
     if conn.execute("SELECT to_regclass('v_markdown_status') AS v").fetchone()["v"]:
         markdown = conn.execute("SELECT * FROM v_markdown_status ORDER BY source, status").fetchall()
-    return {"runs": runs, "counts": counts, "files": files, "markdown": markdown}
+    embeddings = []
+    if conn.execute("SELECT to_regclass('v_embed_status') AS v").fetchone()["v"]:
+        embeddings = conn.execute("SELECT * FROM v_embed_status ORDER BY source").fetchall()
+    return {"runs": runs, "counts": counts, "files": files, "markdown": markdown,
+            "embeddings": embeddings}
 
 
 def dumps(value: Any) -> str:
