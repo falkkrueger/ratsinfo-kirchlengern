@@ -41,6 +41,7 @@ class FakeOParl:
         self.fail_429 = 0
         self.paper_name = "Antrag Radweg"
         self.include_paper_2 = True
+        self.person_404_when_unchanged = False
 
     def paper(self, n: int) -> dict:
         return {
@@ -77,6 +78,9 @@ class FakeOParl:
         if path.endswith("/body/1/legislativeterm"):
             return j([])  # SD.NET RIM liefert leere Listen als nacktes Array
         if path.endswith("/body/1/person"):
+            if "modified_since" in q and self.person_404_when_unchanged:
+                return httpx.Response(404, json={"error": "Die angeforderte Ressource wurde nicht gefunden.",
+                                                 "code": 802}, headers={"content-type": "application/json"})
             return j({"data": [{"id": f"{BASE}/person/1", "type": T + "Person", "name": "Erika Muster"}],
                       "links": {}})
         if path.endswith("/files/1.pdf"):
@@ -253,7 +257,7 @@ def test_convert_files(conn, tmp_path):
 
     conv = FakeConverter()
     counts = convert_files(conn, client, conv, tmp_dir=str(tmp_path), max_bytes=10 << 20)
-    assert counts == {"ok": 2, "empty": 0, "low_quality": 0, "error": 0}
+    assert counts == {"ok": 2, "empty": 0, "low_quality": 0, "unavailable": 0, "error": 0}
     # Scan (needs_ocr) zuerst und mit voller OCR
     assert conv.calls[0][1] is True and conv.calls[1][1] is False
     rows = {r["file_id"]: r for r in conn.execute("SELECT * FROM file_markdown").fetchall()}
@@ -262,7 +266,7 @@ def test_convert_files(conn, tmp_path):
     assert list(tmp_path.iterdir()) == []
     # Zweiter Durchlauf: nichts mehr zu tun
     assert convert_files(conn, client, conv, tmp_dir=str(tmp_path), max_bytes=10 << 20) == \
-        {"ok": 0, "empty": 0, "low_quality": 0, "error": 0}
+        {"ok": 0, "empty": 0, "low_quality": 0, "unavailable": 0, "error": 0}
     st = db.status_summary(conn)
     assert {r["status"]: r["n"] for r in st["markdown"]} == {"ok": 2}
 
@@ -366,3 +370,39 @@ def test_scan_fallback_tries_all_orientations(tmp_path, monkeypatch):
     assert res.pages == ["Der Rat beschließt den Haushalt"]
     assert seen[0] == 180 and 90 in seen
     assert not (tmp_path / "scan.pdf.orig").exists()
+
+
+def test_modified_since_404_means_no_changes(conn):
+    fake = FakeOParl()
+    sid = db.ensure_source(conn, "Test", f"{BASE}/system")
+    source = {"id": sid, "url": f"{BASE}/system", "name": "Test"}
+    client = make_client(fake)
+    sync_objects(conn, client, source, db.start_run(conn, sid, "objects", None), None)
+    fake.person_404_when_unchanged = True
+    run = db.start_run(conn, sid, "objects", None)
+    stats, problems = sync_objects(conn, client, source, run, dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc))
+    assert problems == []
+    assert conn.execute("SELECT count(*) AS n FROM v_person").fetchone()["n"] == 1
+
+
+def test_unavailable_file_does_not_count_as_error(conn, tmp_path):
+    from ratsync.convert import convert_files
+    fake = FakeOParl()
+    sid = db.ensure_source(conn, "Test", f"{BASE}/system")
+    source = {"id": sid, "url": f"{BASE}/system", "name": "Test"}
+    client = make_client(fake)
+    run = db.start_run(conn, sid, "objects", None)
+    sync_objects(conn, client, source, run, None)
+    sync_files(conn, client, source, run, max_bytes=10 << 20, tmp_dir=str(tmp_path))
+    db.finish_run(conn, run, "success", {})
+    orig = fake.handler
+
+    def empty_html(request):
+        if str(request.url).endswith(".pdf"):
+            return httpx.Response(200, content=b"", headers={"content-type": "text/html"})
+        return orig(request)
+
+    client2 = ThrottledClient("test", min_interval=0, timeout=5, max_retries=0,
+                              transport=httpx.MockTransport(empty_html), sleep=lambda s: None)
+    counts = convert_files(conn, client2, FakeConverter(), tmp_dir=str(tmp_path), max_bytes=10 << 20)
+    assert counts["unavailable"] == 2 and counts["error"] == 0

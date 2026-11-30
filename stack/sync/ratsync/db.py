@@ -224,7 +224,7 @@ CREATE TABLE IF NOT EXISTS file_markdown (
 ALTER TABLE file_markdown ADD COLUMN IF NOT EXISTS quality REAL;
 ALTER TABLE file_markdown DROP CONSTRAINT IF EXISTS file_markdown_status_check;
 ALTER TABLE file_markdown ADD CONSTRAINT file_markdown_status_check
-    CHECK (status IN ('ok', 'empty', 'low_quality', 'error'));
+    CHECK (status IN ('ok', 'empty', 'low_quality', 'unavailable', 'error'));
 CREATE OR REPLACE VIEW v_markdown_status AS
 SELECT s.name AS source, coalesce(m.status, 'offen') AS status, count(*) AS n
 FROM oparl_object o JOIN source s ON s.id = o.source_id

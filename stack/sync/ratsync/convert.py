@@ -304,7 +304,7 @@ def convert_files(conn, client: ThrottledClient, converter, *, tmp_dir: str, max
     """Wandelt offene Dateien aller aktiven Quellen um. Rückgabe: Zähler."""
     db.ensure_markdown_schema(conn)
     os.makedirs(tmp_dir, exist_ok=True)
-    counts = {"ok": 0, "empty": 0, "low_quality": 0, "error": 0}
+    counts = {"ok": 0, "empty": 0, "low_quality": 0, "unavailable": 0, "error": 0}
     done = 0
     streak = 0
     while limit is None or done < limit:
@@ -321,7 +321,7 @@ def convert_files(conn, client: ThrottledClient, converter, *, tmp_dir: str, max
         result = _convert_one(conn, client, converter, row, tmp_dir, max_bytes)
         counts[result] += 1
         done += 1
-        streak = streak + 1 if result == "error" else 0
+        streak = streak + 1 if result == "error" else 0  # "unavailable" zählt nicht
         if streak >= MAX_CONSECUTIVE_ERRORS:
             raise RuntimeError(f"{streak} Fehler in Folge, Umwandlung angehalten (siehe file_markdown.error)")
     return counts
@@ -334,9 +334,19 @@ def _convert_one(conn, client, converter, row: dict, tmp_dir: str, max_bytes: in
     os.close(fd)
     started = time.monotonic()
     try:
-        client.download(url, path, max_bytes)
-        if ext == ".pdf" and not _is_pdf(path):
-            raise ValueError("Antwort ist kein PDF")
+        size = client.download(url, path, max_bytes)
+        if not size or (ext == ".pdf" and not _is_pdf(path)):
+            # Server liefert die Datei nicht mehr (leere text/html-Antwort): kein Fehler unsererseits
+            db.save_markdown(conn, row["source_id"], row["id"], status="unavailable",
+                             source_sha256=row["sha256"], engine=ENGINE, ocr=None, pages=None,
+                             seconds=time.monotonic() - started,
+                             error=f"Server lieferte {size or 0} Bytes ohne PDF")
+            log.warning("Datei %s: vom Server nicht mehr geliefert", row["id"])
+            return "unavailable"
+        # Vorab als Versuch vermerken: stirbt der Prozess (Speicher), zählt das als Fehlversuch
+        db.save_markdown(conn, row["source_id"], row["id"], status="error", source_sha256=row["sha256"],
+                         engine=ENGINE, ocr=None, pages=None, seconds=None,
+                         error="Umwandlung abgebrochen (Prozess beendet, z. B. Speicherlimit)")
         res = converter.convert(path, force_ocr=row["text_status"] == "needs_ocr",
                                 page_count=row["page_count"])
         db.save_markdown(conn, row["source_id"], row["id"], status=res.status,

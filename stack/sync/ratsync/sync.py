@@ -60,7 +60,15 @@ def _walk_list(conn, client: ThrottledClient, source_id: int, list_url: str, run
         url = with_query(list_url, modified_since=since.isoformat(timespec="seconds")) if since else list_url
         from_start = True
     while url:
-        items, nxt = page_items(client.get_json(url))
+        try:
+            items, nxt = page_items(client.get_json(url))
+        except FetchError as exc:
+            # SD.NET RIM antwortet auf modified_since ohne Änderungen mit 404 (code 802)
+            if exc.status == 404 and "modified_since=" in url:
+                log.info("%s: keine Änderungen seit %s", list_url, since)
+                items, nxt = [], None
+            else:
+                raise
         with conn.transaction():
             _store_page(conn, source_id, items, run_id, stats)
             db.set_cursor(conn, source_id, list_url, nxt, since, run_id)
