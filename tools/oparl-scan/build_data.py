@@ -50,6 +50,8 @@ for r in base["Gemeinden"][1:]:
     v = verb.get(ars[:9])
     if s < 2 and v and v[5] >= 3:
         s = 2; x = {"s": 2, "o": v[6], "v": v[7], "via": "v"}
+    elif s < 1 and v and v[5] == 1:
+        s = 1; x = {"s": 1, "v": v[7], "r": v[8], "via": "v"}
     gem.append([ars, name, art, int(ew or 0), s, x.get("o") or "", x.get("v") or "", x.get("r") or "", x.get("via", "")])
 
 kt = {}
@@ -97,6 +99,7 @@ out = {
     "sonder": base["OParl-Sonderfälle"][1:],
     "de": agg["DE"],
     "scan": bool(scan),
+    "note": os.environ.get("NOTE", ""),
     "gemgeo": bool(gemgeo),
 }
 od = sys.argv[1] if len(sys.argv) > 1 else f"{W}/site"
@@ -104,6 +107,11 @@ os.makedirs(od, exist_ok=True)
 json.dump(out, open(f"{od}/daten.json", "w"), ensure_ascii=False, separators=(",", ":"))
 if gemgeo:
     os.makedirs(f"{od}/gem", exist_ok=True)
+    import shutil
+    shutil.rmtree(f"{od}/gem"); os.makedirs(f"{od}/gem")
+    byl = collections.defaultdict(dict)
     for kid, paths in gemgeo.items():
-        json.dump(paths, open(f"{od}/gem/{kid}.json", "w"), separators=(",", ":"))
+        byl[kid[:2]][kid] = paths
+    for bl, m in byl.items():
+        json.dump(m, open(f"{od}/gem/{bl}.json", "w"), separators=(",", ":"))
 print("ok", os.path.getsize(f"{od}/daten.json"), agg["DE"])
