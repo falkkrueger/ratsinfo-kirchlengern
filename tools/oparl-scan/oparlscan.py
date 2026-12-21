@@ -86,16 +86,18 @@ def jl_done(path, key):
     return done
 
 # ---------------------------------------------------------------- Stufe 1
-SPARQL = """SELECT ?item ?itemLabel ?ags ?rs ?ks ?site WHERE {
+SPARQL = """PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?item ?itemLabel ?ags ?rs ?ks ?site WHERE {
   { ?item wdt:P439 ?ags } UNION { ?item wdt:P1388 ?rs } UNION { ?item wdt:P440 ?ks }
   ?item wdt:P856 ?site .
   FILTER NOT EXISTS { ?item wdt:P576 ?end }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "de". }
+  OPTIONAL { ?item rdfs:label ?itemLabel FILTER(LANG(?itemLabel)="de") }
 }"""
 
 
 def stage1():
-    url = "https://query.wikidata.org/sparql?format=json&query=" + urllib.parse.quote(SPARQL)
+    url = "https://qlever.dev/api/wikidata?query=" + urllib.parse.quote(SPARQL)
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/sparql-results+json"})
     data = json.load(urllib.request.urlopen(req, timeout=300))
     rows = []
@@ -228,7 +230,7 @@ def vendor_of(u, page=""):
         return "Sternberg SD.NET"
     if "allris" in l or "to010" in l or "si010_" in l or "cc e-gov" in l or "cc-egov" in l:
         return "CC e-gov ALLRIS"
-    if "sessionnet" in l or "somacos" in l or "si0040" in l or "si0057" in l or "sitzung-online" in l or "si0046" in l:
+    if "info.asp" in u.lower() or "/bi/" in u.lower() or "digitalfabrix" in l or "sessionnet" in l or "somacos" in l or "si0040" in l or "si0057" in l or "sitzung-online" in l or "si0046" in l:
         return "Somacos SessionNet"
     if "more-rubin" in l or "more!rubin" in l or "more rubin" in l:
         return "more!rubin"
@@ -302,13 +304,25 @@ def read_bodies(sysj, sys_url):
     return bodies
 
 
-def probe_system(u):
+def probe_system(u, hop=0):
     r = {"ris": u}
     fu, st, ct, page = fetch(u)
     r["ris_status"] = st; r["ris_final"] = fu
     page = page if st == 200 else ""
     v = vendor_of(fu, page)
     r["vendor"] = v
+    # Zwischenseite der Gemeinde: einmal weiter zum eigentlichen System springen
+    if v == "unbekannt" and page and hop == 0 and "oparl" not in page.lower():
+        h0 = urllib.parse.urlsplit(fu).hostname
+        for c in ris_candidates(fu, page):
+            cu = c["u"]
+            if norm_ris(cu) == norm_ris(fu):
+                continue
+            if vendor_of(cu) != "unbekannt" or urllib.parse.urlsplit(cu).hostname != h0:
+                r2 = probe_system(cu, 1)
+                r2["via_page"] = u
+                r2["ris"] = u
+                return r2
     for c in candidates_for(fu, v, page):
         cu, cst, cct, ctxt = fetch(c, accept="application/json")
         r.setdefault("tried", []).append([c, cst])
