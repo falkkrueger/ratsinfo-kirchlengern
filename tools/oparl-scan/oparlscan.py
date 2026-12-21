@@ -217,9 +217,9 @@ def is_oparl(txt):
         return None
     if isinstance(j, dict):
         t = str(j.get("type", ""))
-        if "oparl.org/schema" in t:
+        if "oparl.org" in t and "schema" in t:
             return j
-        if "data" in j and isinstance(j["data"], list) and j["data"] and "oparl.org/schema" in str(j["data"][0].get("type", "")):
+        if "data" in j and isinstance(j["data"], list) and j["data"] and "oparl.org" in str(j["data"][0].get("type", "")):
             return j
     return None
 
