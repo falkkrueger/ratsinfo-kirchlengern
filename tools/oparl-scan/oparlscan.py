@@ -13,7 +13,7 @@ import urllib.request, urllib.parse, urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 UA = "Mozilla/5.0 (compatible; OParl-Verzeichnis-Scan/1.0; einmalige Bestandsaufnahme)"
-TIMEOUT = 20
+TIMEOUT = 12
 HOST_PAUSE = 1.0
 SKIP_HOSTS = {"kirchlengern.ratsinfomanagement.net"}  # bekannt, nicht erneut abfragen
 
@@ -323,9 +323,14 @@ def probe_system(u, hop=0):
                 r2["via_page"] = u
                 r2["ris"] = u
                 return r2
+    fails = 0
     for c in candidates_for(fu, v, page):
+        if fails >= 2:
+            break
         cu, cst, cct, ctxt = fetch(c, accept="application/json")
         r.setdefault("tried", []).append([c, cst])
+        if cst == -1:
+            fails += 1
         if cst == 200:
             j = is_oparl(ctxt)
             if j:
@@ -376,7 +381,7 @@ def norm_ris(u):
     return f"{sp.scheme}://{sp.netloc}{p}"
 
 
-def stage3(workers=48):
+def stage3(workers=96):
     outp = os.path.join(D, "systems.jsonl")
     done = jl_done(outp, "ris")
     seen = {}
