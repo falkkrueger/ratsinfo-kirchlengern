@@ -341,6 +341,33 @@ def probe_system(u, hop=0):
     return r
 
 
+def verify_one(u):
+    r = {"ris": u, "listed": True}
+    cu, st, ct, txt = fetch(u, accept="application/json")
+    r["tried"] = [[u, st]]
+    j = is_oparl(txt) if st == 200 else None
+    if j:
+        r["oparl"] = cu
+        r["oparl_version"] = j.get("oparlVersion") or ("1.1" if "/1.1/" in str(j.get("type")) else "1.0")
+        r["vendor_api"] = j.get("vendor") or j.get("product")
+        r["vendor"] = vendor_of(u)
+        r["bodies"] = read_bodies(j, cu) if "System" in str(j.get("type")) else [{k: j.get(k) for k in ("id", "name", "shortName", "ags", "rgs") if j.get(k)}]
+    return r
+
+
+def stage4(workers=32):
+    """Endpunkte der offiziellen Liste je einmal pruefen."""
+    outp = os.path.join(D, "listed.jsonl")
+    done = jl_done(outp, "ris")
+    todo = [l.strip() for l in open(os.path.join(D, "listed.txt")) if l.strip() and l.strip() not in done]
+    with open(outp, "a", encoding="utf-8") as f, ThreadPoolExecutor(workers) as ex:
+        for fu in as_completed([ex.submit(verify_one, u) for u in todo]):
+            try:
+                f.write(json.dumps(fu.result(), ensure_ascii=False) + "\n"); f.flush()
+            except Exception:
+                pass
+
+
 def norm_ris(u):
     sp = urllib.parse.urlsplit(u)
     p = sp.path
@@ -439,3 +466,5 @@ if __name__ == "__main__":
         stage2(os.path.join(D, "targets.json"))
     elif st == "3":
         stage3()
+    elif st == "4":
+        stage4()
